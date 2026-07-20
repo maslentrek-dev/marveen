@@ -2,11 +2,11 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { PROJECT_ROOT, STORE_DIR } from '../../config.js'
+import { PROJECT_ROOT, STORE_DIR, CHANNEL_PROVIDER } from '../../config.js'
 import { logger } from '../../logger.js'
 import { resolveFromPath } from '../../platform.js'
 import { atomicWriteFileSync } from '../atomic-write.js'
-import { channelStateDir } from '../../channel-provider.js'
+import { channelStateDir, readChannelToken } from '../../channel-provider.js'
 import { sessionExistsOnHost } from '../agent-process.js'
 import { MAIN_CHANNELS_SESSION } from '../main-agent.js'
 import { hardRestartMarveenChannels } from '../channel-monitor.js'
@@ -35,79 +35,67 @@ function readEnvValue(key: string): string | null {
   return null
 }
 
-// Pure auth-presence decision, testable without I/O. Given the probe results
-// (env values, raw credentials.json content, platform, and a lazy Keychain
-// probe) decide whether a usable Claude credential exists. The Keychain probe
-// is only consulted on macOS after the env/file checks miss, so a caller that
-// already has a token (or is not on darwin) never triggers it.
-export function decideClaudeAuthPresent(p: {
-  oauthTokenEnv: string | null
-  apiKeyEnv: string | null
-  credentialsJson: string | null
-  platform: NodeJS.Platform
-  keychainHasCredentials: () => boolean
-}): boolean {
-  if (p.oauthTokenEnv) return true
-  if (p.apiKeyEnv) return true
-  if (p.credentialsJson) {
-    try {
-      const d = JSON.parse(p.credentialsJson) as {
-        claudeAiOauth?: { accessToken?: string }; apiKey?: string
-      }
-      if (d?.claudeAiOauth?.accessToken) return true
-      if (d?.apiKey) return true
-    } catch { /* malformed credentials.json -- treat as absent */ }
-  }
-  // macOS keeps Claude Code credentials in the login Keychain, not in a
-  // credentials.json file. Without this probe a fully-authenticated Mac
-  // install falsely reports no-auth and pops the onboarding wizard over a
-  // working dashboard.
-  if (p.platform === 'darwin' && p.keychainHasCredentials()) return true
-  return false
-}
-
-// Probe the macOS login Keychain for the Claude Code credential item. Any
-// non-zero exit (item absent, `security` unavailable) means "no auth".
-// Hardened per upstream develop: absolute /usr/bin/security (no PATH lookup)
-// and the account name pinned to the current user, so a same-named item under
-// another account never answers for us. Presence-only (no `-w`): the secret
-// itself never enters this process.
+// True auth presence -- an env OAuth token / API key, a real credentials.json
+// OAuth credential, or (macOS) the login Keychain credential. NOT merely "the
+// .env line exists" (it could be empty).
+//
+// The Keychain leg matters: on macOS Claude Code stores the subscription login
+// in the login Keychain and writes NO ~/.claude/.credentials.json, so a fully
+// authenticated fleet looked logged-out to the wizard and the dashboard nagged
+// for a token that would have created a second, drifting credential path.
+// The probe is presence-only: no `-w`, so the credential secret itself never
+// enters this process just to answer a yes/no question. It fails closed (false
+// off macOS / on any lookup error), so a Keychain ACL that refused `security`
+// just falls back to the previous behaviour.
 function keychainHasClaudeCredentials(): boolean {
   if (process.platform !== 'darwin') return false
   try {
     execFileSync(
       '/usr/bin/security',
       ['find-generic-password', '-s', 'Claude Code-credentials', '-a', userInfo().username],
-      { stdio: 'ignore', timeout: 3000 },
+      { timeout: 3000, stdio: 'ignore' },
     )
     return true
   } catch { return false }
 }
 
-// True auth presence -- an env OAuth token / API key, a real credentials.json
-// OAuth credential, or (on macOS) a Keychain credential. NOT merely "the .env
-// line exists" (it could be empty).
-function claudeAuthPresent(): boolean {
-  let credentialsJson: string | null = null
-  try { credentialsJson = readFileSync(HOME_CREDENTIALS, 'utf-8') } catch { /* no / unreadable credentials.json */ }
-  return decideClaudeAuthPresent({
-    oauthTokenEnv: readEnvValue('CLAUDE_CODE_OAUTH_TOKEN'),
-    apiKeyEnv: readEnvValue('ANTHROPIC_API_KEY'),
-    credentialsJson,
-    platform: process.platform,
-    keychainHasCredentials: keychainHasClaudeCredentials,
-  })
+// The fleet setup-token leg (#654): the wizard's own auth step stores the
+// token into FLEET_TOKEN_FILE (see the /api/onboarding/claude-auth handler
+// below), so an install authenticated ONLY via the fleet token has no env
+// var, no ~/.claude/.credentials.json and no Keychain entry -- without this
+// check the wizard re-nagged on every reload right after completing itself.
+// Presence-only, non-empty, same spirit as the other legs.
+function fleetTokenPresent(): boolean {
+  try {
+    return readFileSync(FLEET_TOKEN_FILE, 'utf-8').trim().length > 0
+  } catch { return false }
 }
 
-function telegramConfigured(): boolean {
+function claudeAuthPresent(): boolean {
+  if (readEnvValue('CLAUDE_CODE_OAUTH_TOKEN')) return true
+  if (readEnvValue('ANTHROPIC_API_KEY')) return true
   try {
-    return /^TELEGRAM_BOT_TOKEN=\S/m.test(readFileSync(join(channelStateDir('telegram'), '.env'), 'utf-8'))
-  } catch { return false }
+    const d = JSON.parse(readFileSync(HOME_CREDENTIALS, 'utf-8')) as {
+      claudeAiOauth?: { accessToken?: string }; apiKey?: string
+    }
+    if (d?.claudeAiOauth?.accessToken) return true
+    if (d?.apiKey) return true
+  } catch { /* no / unreadable credentials.json */ }
+  if (fleetTokenPresent()) return true
+  return keychainHasClaudeCredentials()
+}
+
+// Active-channel checks, provider-aware (NOT hardcoded to Telegram). A
+// Discord-switched (or Slack/etc.) install has no telegram/ state dir, so a
+// telegram-only probe would report "not configured" forever and pop the wizard
+// over a working dashboard. readChannelToken knows each provider's env key.
+function channelConfigured(): boolean {
+  return readChannelToken(CHANNEL_PROVIDER, join(channelStateDir(CHANNEL_PROVIDER), '.env')) != null
 }
 
 function paired(): boolean {
   try {
-    const a = JSON.parse(readFileSync(join(channelStateDir('telegram'), 'access.json'), 'utf-8')) as {
+    const a = JSON.parse(readFileSync(join(channelStateDir(CHANNEL_PROVIDER), 'access.json'), 'utf-8')) as {
       allowFrom?: unknown[]; groups?: Record<string, unknown>
     }
     const allow = Array.isArray(a.allowFrom) ? a.allowFrom.length : 0
@@ -153,7 +141,7 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
   if (path === '/api/onboarding/status' && method === 'GET') {
     const claude = claudeAuthPresent()
     const running = agentsRunning()
-    const tg = telegramConfigured()
+    const ch = channelConfigured()
     const pr = paired()
     json(res, {
       identityConfirmed: identityConfirmed(),
@@ -161,11 +149,11 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
       currentOwnerName: readEnvValue('OWNER_NAME') || '',
       claudeAuthPresent: claude,
       agentsRunning: running,
-      telegramConfigured: tg,
+      channelConfigured: ch,
       paired: pr,
       // The identity step never re-opens the wizard on an already-configured
       // install: it only participates while first-run setup is incomplete.
-      needsOnboarding: !claude || !running || !tg || !pr,
+      needsOnboarding: !claude || !running || !ch || !pr,
     })
     return true
   }
