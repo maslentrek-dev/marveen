@@ -67,7 +67,7 @@ done
 # --- Test 2: two-sample logic (STUCK / WEDGED) via direct import ---
 echo ""
 echo "Test 2: two-sample STUCK/WEDGED"
-python3 - << PYEOF && pass "STUCK/WEDGED need a stale (>=120s, identical) pane, not just a repeated token" || fail "two-sample assertions"
+python3 - << PYEOF && pass "STUCK needs a stale identical pane; WEDGED needs no-ready-prompt + stale identical pane; a ready prompt is never WEDGED" || fail "two-sample assertions"
 import importlib.util, time
 spec = importlib.util.spec_from_file_location("wc", "$CLI")
 wc = importlib.util.module_from_spec(spec); spec.loader.exec_module(wc)
@@ -92,23 +92,35 @@ s1_recent = dict(s1); s1_recent["ts"] = s1["ts"] - 30
 lbl3c, _ = wc.classify(busy, prev=s1_recent)
 assert lbl3c == "BUSY", lbl3c
 
-shells = "❯\\n  · 3 shells · ctrl+t to hide tasks"
-lbl4, s4 = wc.classify(shells)
-assert lbl4 == "IDLE", lbl4          # first sighting: benign
-# identical shells pane, >=120s later -> WEDGED (true stagnation)
-s4_old = dict(s4); s4_old["ts"] = s4["ts"] - 180
-lbl5, _ = wc.classify(shells, prev=s4_old)
-assert lbl5 == "WEDGED", lbl5
-# same shells count but the pane is still changing (e.g. picard-channels
-# 2026-07-19/20: "1 shell still running" persisted for many polls while
-# actively answering Telegram messages) -> stays IDLE, not a false WEDGED
-shells_changed = "❯\\n  new message handled here\\n  · 3 shells · ctrl+t to hide tasks"
-lbl6, _ = wc.classify(shells_changed, prev=s4_old)
-assert lbl6 == "IDLE", lbl6
-# identical shells pane, but <120s since the previous sample -> stays IDLE
-s4_recent = dict(s4); s4_recent["ts"] = s4["ts"] - 30
-lbl7, _ = wc.classify(shells, prev=s4_recent)
-assert lbl7 == "IDLE", lbl7
+# A ready idle prompt (❯ present, no esc-to-interrupt) is NEVER a wedge, even
+# with a shells indicator also present, even byte-identical across two stale
+# (>=120s) polls -- this is the actual all-night incident (2026-07-20/21):
+# picard-channels sat idle-and-fine between 30-min heartbeats, byte-identical
+# poll to poll (nothing to render, nobody talking to it), and the old
+# content-hash gate confirmed WEDGED instead of protecting against it because
+# "unchanged" is also what a calm idle session looks like.
+shells_ready = "❯\\n  · 3 shells · ctrl+t to hide tasks"
+lbl4, s4 = wc.classify(shells_ready)
+assert lbl4 == "IDLE", lbl4
+s4_old = dict(s4); s4_old["ts"] = s4["ts"] - 1800  # a full 30-min heartbeat gap
+lbl5, _ = wc.classify(shells_ready, prev=s4_old)
+assert lbl5 == "IDLE", lbl5          # still IDLE -- ready prompt always wins
+
+# The narrow surviving WEDGED case: a shells indicator with NO ready prompt
+# anywhere in the capture (a torn/non-ready render pinned by an orphaned
+# shell) -- first sighting is unconfirmed, matching stale (>=120s) second
+# sighting is WEDGED.
+shells_no_prompt = "  working…\\n  · 3 shells · ctrl+t to hide tasks"
+lbl6, s6 = wc.classify(shells_no_prompt)
+assert lbl6 == "UNKNOWN", lbl6       # first sighting: not yet confirmed
+s6_old = dict(s6); s6_old["ts"] = s6["ts"] - 180
+lbl7, _ = wc.classify(shells_no_prompt, prev=s6_old)
+assert lbl7 == "WEDGED", lbl7        # identical, no ready prompt, stale -> real wedge signal
+# but if that same no-prompt pane is still changing between polls -> not yet
+# confirmed, stays UNKNOWN rather than false-alarming on a mid-render blip
+shells_no_prompt_changed = "  still working…\\n  · 3 shells · ctrl+t to hide tasks"
+lbl8, _ = wc.classify(shells_no_prompt_changed, prev=s6_old)
+assert lbl8 == "UNKNOWN", lbl8
 PYEOF
 
 echo ""

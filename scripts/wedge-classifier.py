@@ -9,16 +9,21 @@ LLM. Complements (does not replace) layer 1 (channel-watchdog keepalive) and
 layer 2 (inbound-probe transcript deafness).
 
 States:
-  IDLE           prompt box, no busy footer, no background-shells indicator
+  IDLE           a ready prompt box (❯) is visible, no busy footer -- this
+                 ALWAYS wins over a background-shells indicator elsewhere in
+                 the footer, a lingering shell there is common/benign and the
+                 REPL is provably live and ready for the next prompt
   BUSY           `esc to interrupt` visible (normal working state)
   PERMISSION     a permission prompt is parked ("Do you want to proceed?")
   SESSION-LIMIT  the quota modal ("What do you want to do?" / "Stop and wait")
-  WEDGED         background-shells indicator present AND the whole pane is
-                 byte-identical across 2 polls >=120s apart (a lingering
-                 shell alone is common/benign; true stagnation is the signal)
+  WEDGED         background-shells indicator present, NO ready prompt visible
+                 anywhere in the capture (a torn/non-ready render pinned by an
+                 orphaned shell), AND the whole pane is byte-identical across
+                 2 polls >=120s apart
   STUCK          busy timer frozen: same elapsed-seconds token AND identical
                  pane content across 2 polls >=120s apart
-  UNKNOWN        none of the above (e.g. capture failed mid-render)
+  UNKNOWN        none of the above (e.g. capture failed mid-render, or a
+                 not-yet-confirmed no-prompt+shells first sighting)
 
 Auto-resolve (Arnold, 2026-07-09): with --resolve, a SESSION-LIMIT modal is
 answered with option 1 ("Stop and wait") -- NEVER option 2 (upgrade) -- so a
@@ -113,23 +118,35 @@ def classify(text: str, prev: dict | None = None) -> tuple[str, dict]:
             return "STUCK", sample
         return "BUSY", sample
 
+    # Ready idle prompt: the REPL box is live and waiting for input. This is
+    # NEVER a wedge, regardless of a background-shells indicator elsewhere in
+    # the footer -- a lingering shell is common/benign, and checked BEFORE the
+    # shells branch so a ready prompt always wins. (2026-07-20/21: the
+    # content-hash gate below was written for the opposite case -- shells
+    # present + pane CHANGING = benign -- and doesn't help a genuinely idle
+    # pane, which is ALSO byte-identical poll to poll between two 30-min
+    # heartbeats; picard-channels alerted false WEDGED all night on exactly
+    # this idle-and-fine steady state. A visible ready prompt is a stronger,
+    # direct signal that the session can accept a prompt right now, which is
+    # the only thing the scheduler actually needs to know.)
+    if RX_PROMPT_BOX.search(text):
+        return "IDLE", sample
+
     shells = RX_SHELLS.search(text)
     if shells:
         sample["shells"] = shells.group(1)
         sample["content_hash"] = content_hash
-        # Orphaned background shells: the shells indicator persisting is NOT
-        # by itself the wedge signal (a legit lingering shell shows it on
-        # every poll for as long as it runs) -- the pane content must ALSO be
-        # byte-identical to the previous poll, >=120s apart, i.e. nothing
-        # rendered at all in that window.
+        # No ready prompt AND a shells indicator: the narrow case the WEDGED
+        # state actually targets -- a torn/non-ready render with an orphaned
+        # shell pinning it, not a calm idle-with-background-shell steady
+        # state (that already returned IDLE above). Still gate on 2-sample
+        # stagnation (content-hash + 120s) to avoid single-poll render noise.
         if (prev and prev.get("shells") is not None
                 and prev.get("content_hash") == content_hash
                 and sample["ts"] - prev.get("ts", 0) >= 120):
             return "WEDGED", sample
-        return "IDLE", sample  # first sighting, or pane still changing: benign
+        return "UNKNOWN", sample  # first sighting, or still changing: not yet confirmed
 
-    if RX_PROMPT_BOX.search(text):
-        return "IDLE", sample
     return "UNKNOWN", sample
 
 
