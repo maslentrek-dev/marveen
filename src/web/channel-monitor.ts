@@ -32,6 +32,7 @@ import {
   stuckInputSignature, decideStuckInputRecovery, parkedChannelInput,
   parkedInputText, shouldClearTruncatedPreamble,
   parkedInputRowCount, submitLanded, decideStuckInputAction,
+  parkedScheduledTaskInput, parkedMachineOriginInput, parkedMainInputHasRemedy,
   type StuckInputState, type StuckInputThresholds, type StuckInputAction,
   type StuckInputActionFacts,
 } from '../pane-state.js'
@@ -251,14 +252,29 @@ export function decideStuckInputRestart(
 // actively recovering ('typing') -- give soft recovery time to submit instead
 // of nuking the session. A session that is genuinely DEAD (not even soft-
 // recovering) is still caught by the keepalive-staleness watchdog (~18min), the
-// pre-#452 backstop. This narrows the hard restart to unreadable/error panes and
-// leaves the routine parked-input case to the non-destructive soft path.
-// Reuses shouldDeferKeepaliveRespawn (single source of truth for busy/typing).
+// pre-#452 backstop.
+//
+// DEADLOCK CARVE-OUT (2026-07-25 hermes incident): the blanket 'typing' defer
+// muted the channel PERMANENTLY when the parked text had NO soft remedy (a
+// multi-row non-<channel> block on the main session -> decideStuckInputAction
+// 'hold' forever) -- the keepalive backstop defers on the same 'typing' signal,
+// so nothing ever recovered. A 'typing' pane therefore no longer defers when
+// BOTH hold: (1) the parked text is identifiably machine-injected (a known
+// delivery wrapper prefix -- never a human draft mid-composition), and (2) the
+// soft recovery has no move for it ('hold'). Everything else keeps deferring:
+// genuine 'busy', a human-looking draft, and any parked text soft recovery can
+// still submit/clear on its own.
 export function applyStuckRestartBusyGuard(
   paneState: PaneState | null,
   decision: 'restart' | 'alert' | 'skip',
+  opts?: { machineOrigin: boolean; softRemedy: boolean },
 ): 'restart' | 'alert' | 'skip' {
-  return shouldDeferKeepaliveRespawn(paneState) ? 'skip' : decision
+  if (paneState === 'busy') return 'skip'
+  if (paneState === 'typing') {
+    const unrecoverable = opts != null && opts.machineOrigin && !opts.softRemedy
+    return unrecoverable ? decision : 'skip'
+  }
+  return decision
 }
 
 // Session-agnostic stuck-input recovery: capture the pane, and if a channel
@@ -305,6 +321,7 @@ export async function recoverStuckInputForSession(
       truncatedPreamble: shouldClearTruncatedPreamble(pane),
       allowPlainReinject,
       hasPlainText: allowPlainReinject && parkedInputText(pane) != null,
+      scheduledTaskBlock: parkedScheduledTaskInput(pane),
     }
     const action = decideStuckInputAction(facts)
     await performStuckInputAction(session, action, pane, block, sig, attempt)
@@ -349,6 +366,10 @@ async function performStuckInputAction(
       }
       case 'clear-preamble':
         logger.warn({ session, attempt }, 'Stuck input -- truncated safety preamble, clearing buffer (no re-inject)')
+        await clearInputBuffer(session)
+        break
+      case 'clear-scheduled':
+        logger.warn({ session, attempt }, 'Stuck input -- parked scheduled-task tick, clearing buffer (no re-inject; next schedule fire re-delivers)')
         await clearInputBuffer(session)
         break
       case 'enter':
@@ -968,21 +989,41 @@ function maybeRestartWedgedMainChannel(state: StuckInputState): void {
   // escalation forever while the scheduler starves behind the same ghost.
   const paneContent = captureParkedInputView(MAIN_CHANNELS_SESSION)
   const paneState = paneContent != null ? detectPaneState(paneContent) : null
+  // Deadlock carve-out facts: read from the ghost-stripped parked view (same
+  // view the soft recovery uses) so a dim autocomplete hint never counts.
+  const parkedView = paneState === 'typing' ? captureParkedInputView(MAIN_CHANNELS_SESSION) : null
+  const machineOrigin = parkedView != null && parkedMachineOriginInput(parkedView)
+  const softRemedy = parkedView != null && parkedMainInputHasRemedy(parkedView)
   const action = applyStuckRestartBusyGuard(paneState, decideStuckInputRestart(
     parked, state.attempts, MAIN_STUCK_THRESHOLDS.maxAttempts,
     Date.now(), lastStuckRestartAt, stuckRestartCount,
     STUCK_RESTART_MIN_INTERVAL_MS, STUCK_RESTART_MAX_CONSECUTIVE,
-  ))
+  ), { machineOrigin, softRemedy })
   if (action === 'skip' && shouldDeferKeepaliveRespawn(paneState)) {
-    logger.info({ paneState, attempts: state.attempts }, 'Stuck-input restart deferred -- main pane is busy (working, not wedged)')
-    // REAL parked input on MAIN, soft recovery exhausted: the busy-guard
-    // (rightly) blocks the hard restart forever -- a restart would destroy the
-    // operator's parked draft, and the box is deliberately never auto-cleared
-    // (2026-06-30 Balogh near-miss). Before 2026-07-08 this path was fully
-    // SILENT, so a genuinely wedged main input starved every scheduled task
-    // with zero operator signal. Policy (Picard, 2026-07-08): ALERT, never
-    // clear. One alert per parked-text spell.
-    if (shouldAlertMainParkedInput(paneState, state.attempts, MAIN_STUCK_THRESHOLDS.maxAttempts, state.parkedSig, mainParkedAlertSig)) {
+    logger.info(
+      { paneState, attempts: state.attempts, machineOrigin, softRemedy },
+      paneState === 'busy'
+        ? 'Stuck-input restart deferred -- main pane is busy (working, not wedged)'
+        : 'Stuck-input restart deferred -- parked input still recoverable or possibly a human draft',
+    )
+    // REAL (non-machine-origin) parked input on MAIN, soft recovery exhausted:
+    // the busy-guard (rightly) blocks the hard restart forever -- a restart
+    // would destroy the operator's parked draft, and the box is deliberately
+    // never auto-cleared (2026-06-30 Balogh near-miss). Before 2026-07-08 this
+    // path was fully SILENT, so a genuinely wedged main input starved every
+    // scheduled task with zero operator signal. Policy (Picard, 2026-07-08):
+    // ALERT, never clear. One alert per parked-text spell.
+    //
+    // Kept alongside the 2026-07-25 deadlock carve-out above: that carve-out
+    // only reaches this block at all when machineOrigin is true AND a soft
+    // remedy still exists (applyStuckRestartBusyGuard returns a non-'skip'
+    // decision -- restart escalation -- the moment machineOrigin is true with
+    // NO soft remedy, short-circuiting past this whole block before it runs,
+    // so one event is never both an alert and a restart). The explicit
+    // !machineOrigin guard below is belt-and-suspenders for that same reason:
+    // a still-recoverable machine-origin block should get another soft-retry
+    // tick, not a premature human-draft alert.
+    if (!machineOrigin && shouldAlertMainParkedInput(paneState, state.attempts, MAIN_STUCK_THRESHOLDS.maxAttempts, state.parkedSig, mainParkedAlertSig)) {
       mainParkedAlertSig = state.parkedSig
       logger.error({ session: MAIN_CHANNELS_SESSION, attempts: state.attempts }, 'Main parked input survived soft recovery -- alerting operator (never auto-cleared)')
       sendAlert(`⚠️ A ${MAIN_CHANNELS_SESSION} input boxában valódi beírt szöveg ragadt be, és a soft recovery (Enter) nem tudta beküldeni. Biztonsági okból NEM ürítem automatikusan. Amíg ott van, az ütemezett feladatok várakoznak. Kézi lépés: tmux attach -t ${MAIN_CHANNELS_SESSION}, majd Enter (beküldés) vagy Ctrl-U (törlés).`)

@@ -81,6 +81,7 @@ window._i18n.en = {
   'nav.connectors':   'MCP',
   'nav.migrate':      'Migrate',
   'nav.docs':         'Documentation',
+  'nav.research':     'Research',
   'nav.status':       'Status',
   'nav.approvals':    'Approvals',
   'nav.settings':     'Settings',
@@ -239,6 +240,7 @@ window._i18n.en = {
   'kanban.toast.subtask_deleted': 'Subtask deleted',
   'kanban.toast.parent_updated': 'Parent updated',
   'kanban.toast.parent_unset':   'Parent removed',
+  'kanban.toast.status_updated': 'Status updated',
   'kanban.toast.assignee_updated': 'Assignee updated',
   'kanban.toast.comment_no_author': 'Select an author for the comment',
   'kanban.toast.comment_failed': 'Comment not saved: {msg}',
@@ -582,6 +584,16 @@ window._i18n.en = {
   'docs.download_btn':           '⬇ Download .md',
   'docs.open_error':             'Failed to open',
 
+  // --- Research ---
+  'research.page_title':         'Research',
+  'research.page_subtitle':      "Each agent's research/ folder in readable form",
+  'research.loading':            'Loading...',
+  'research.select_hint':        'Select a document from the list on the left.',
+  'research.list_load_error':    'Failed to load the list',
+  'research.empty_list':         'No research documents found.',
+  'research.empty_content':      'No documents to display.',
+  'research.open_error':         'Failed to open',
+
   // --- Status ---
   'status.page_title':           'Status',
   'status.page_subtitle':        'Claude service status',
@@ -637,7 +649,10 @@ window._i18n.en = {
   'team.page_title':             'Team',
   'team.page_subtitle':          'Who reports to whom and who delegates to whom',
   'team.btn.refresh':            'Refresh',
-  'team.hint':                   'Roles and reporting relationships can be edited on the agent detail > Team tab.',
+  'team.hint':                   'Drag an agent onto another to make it a subordinate. Roles and finer settings live on the agent detail > Team tab.',
+  'team.drop.saved':             '{child} now reports to {parent}',
+  'team.drop.cycle':             "Can't place a manager under its own subordinate.",
+  'team.drop.error':             'Failed to save the reporting change.',
 
   // --- Messages ---
   'messages.page_title':         'Messages',
@@ -1664,6 +1679,10 @@ window._i18n.en = {
   'auth.login.err_network':       'Network error.',
   'auth.banner.text':             'Add a username+password login for browser access.',
   'auth.banner.action':           'Set up login',
+  'branch_drift.banner.text':     'This install follows the {branch} development branch, not the released main branch, so updates can bring unreleased code. Switch back to the product branch:',
+  'branch_drift.notice.on_main':  'Tracked branch: the released product branch',
+  'branch_drift.notice.off_main': 'Tracked branch: {branch}. This is not the released product branch (main), so updates deliver unreleased code.',
+  'branch_drift.notice.heal':     'Switch back to the product branch:',
   'auth.card.title':              'Dashboard login',
   'auth.card.unavailable':        'Login status unavailable.',
   'auth.card.setup_desc':         'Create a username+password login for browser access (Tailscale Serve, LAN, mobile QR).',
@@ -1681,5 +1700,14 @@ window._i18n.en = {
   'auth.card.logout':             'Log out',
   'auth.card.active_sessions':    'Active sessions',
   'auth.card.token_mode':         'You are using token access. A browser login is configured.',
+
+  'trace.loading':                'Loading...',
+  'trace.no_traces':              'No traces for this agent',
+  'trace.no_spans':               'No spans in this trace',
+  'trace.load_error':             'Failed to load trace',
+  'trace.status.ok':              'OK',
+  'trace.status.error':           'Error',
+  'trace.status.running':         'Running',
+  'trace.status.timeout':         'Timeout',
 
 }
