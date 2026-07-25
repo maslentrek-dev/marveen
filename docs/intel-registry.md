@@ -31,12 +31,15 @@ Amit ettől kapsz:
 
 ### Táblák
 
-- `known_facts_registry`: id, title, domain, source, source_tier (1-3), status (new/evolving/stable/closed), priority_score (0..1), content, fact_hash (UNIQUE), created/updated/expires_at
+- `known_facts_registry`: id, title, domain, source, source_tier (1-3), status (new/evolving/stable/closed), priority_score (0..1), content, fact_hash (UNIQUE), created/updated/expires_at, + (2026-07-25) published_at, data_as_of, verified_at, confidence_level (high/medium/low/unverified), validity, maslen_area
 - `watchlist`: követendő irányok, amelyek még nem tények
-- `decision_log`: recommendation, reasoning, assumption, evidence, what_would_falsify, owner_reaction, outcome
+- `decision_log`: recommendation, reasoning, assumption, evidence, what_would_falsify, owner_reaction, outcome, + (2026-07-25) headline_fact, conclusion, confidence_level, later_verdict (correct/incorrect/unclear, utólag stampelve `set-verdict`-tel), rule_to_amend
 - `active_focus`: aktuálisan kiemelt témák, deep/transient móddal és lejárattal
+- `unverified_claims_registry` (2026-07-25): claim_type (marketing_price/rumor/analyst_expectation/single_source/unofficial/social_media) + title/domain/source/published_at/content/maslen_area -- a known_facts_registry mérce alatti állítások, sosem kerülnek be tényként a briefbe
+- `price_benchmark_registry` (2026-07-25): commodity (HRC/CRC/HDG/PPGI/Brent/TTF/electricity/diesel/EURHUF/EURRON, ...), value, unit, currency, region, incoterm, delivery_basis (exworks/delivered), price_type (offer/index/transaction), data_as_of, source
+- `competitor_intelligence_registry` (2026-07-25): country, site, product, thickness, coating, price, vat_included, freight, warranty, date, source, verified
 
-A séma idempotens (`CREATE TABLE IF NOT EXISTS`), minden CLI-hívás és import biztosítja -- friss telepítésen nincs külön migrációs lépés, de explicit is futtatható: `python3 scripts/intel_db.py init`.
+A séma idempotens (`CREATE TABLE IF NOT EXISTS`), minden CLI-hívás és import biztosítja -- friss telepítésen nincs külön migrációs lépés, de explicit is futtatható: `python3 scripts/intel_db.py init`. A 2026-07-25-i bővítés a két meglévő táblát (`known_facts_registry`, `decision_log`) `ALTER TABLE ADD COLUMN`-nal bővíti (idempotens, `pragma table_info` ellenőrzéssel, adatvesztés nélkül), a három új táblát pedig a szokásos `CREATE TABLE IF NOT EXISTS` hozza létre.
 
 ### CLI
 
