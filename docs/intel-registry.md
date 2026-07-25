@@ -64,6 +64,36 @@ python3 scripts/intel_db.py
 
 Fact-id: ha nem adsz `--id`-t, a CLI determinista azonosítót generál (`<domain>-<YYYYMMDD>-<hash8>`), így ugyanaz a találat ugyanazon a napon update-be fut. Azonos tartalom MÁS id alatt (UNIQUE `fact_hash`) tiszta no-op: `DUPLICATE content already in registry`, exit 0 -- a collector-promptnak nem kell hibaágat kezelnie.
 
+### Publikálás előtti minőségi kapu (2026-07-25, `scripts/intel_quality_gate.py`)
+
+A napi brief-nek szánt "signal"-eket (strukturált JSON, ld. a szkript
+docstringjét) egy determinisztikus (LLM nélküli) kapu ellenőrzi, MIELŐTT
+tényként megjelenhetnének a briefben:
+
+- **Kritikus szabályok** (bármelyik bukása ⚪ + "Nem kellően ellenőrzött --
+  vezetői döntésre nem használható" -- a signal SOHA nem jelenhet meg
+  tényként): van forrás; tény és következtetés külön mezőben; gyorsváltozó
+  (ár/FX/kvóta) adatnál van adat-időpont; ár/FX-jelnél legalább 2 FÜGGETLEN
+  forrás (a `sources:[{{outlet,origin,is_syndication}}]` szerkezetből a
+  különböző `origin`-eket számolja -- 3 URL egy Fastmarkets-szindikációból =
+  1 forrás); érvényes ártípus; marketingár csak spec-cel; döntési jelnél a
+  MASLEN-hatás `derived_from`-mal levezetve.
+- **Jelzések** (nem blokkolnak, de látszanak): frissességi határ adattípusonként
+  (FX/energia 24h, acél spot/index 5 munkanap, dízel 7 nap, versenytárs-ár 30
+  nap -- lejáratkor külön "Elavult referencia -- trendösszehasonlításra"
+  címke, NEM a kritikus bukás); jogi tény elsődleges forrás nélkül (EUR-Lex/EU
+  Bizottság/EU Tanács) -> bizalmi szint sapkázva "medium"-ra; több szám közös,
+  nem bontható forrással; eltérő időpontú árak összehasonlítása jelölés
+  nélkül; FX nem-ECB/MNB forrásnál hiányzó módszertani megjegyzés; tiltott
+  túlzó szóhasználat; duplikátum (a valódi `known_facts_registry.fact_hash`
+  ellen ellenőrizve); hiányzó publikálási dátum; hiányzó ellentétes-bizonyíték
+  jelölés.
+
+```bash
+python3 scripts/intel_quality_gate.py --file signals.json   # batch: JSON + emberi összefoglaló
+python3 scripts/intel_quality_gate.py --selftest             # beépített tesztesetek
+```
+
 ### Bekapcsolás
 
 1. A telepítő a két sablont a `~/.claude/scheduled-tasks/` alá seedeli (`{{INSTALL_DIR}}`, `{{MAIN_AGENT_ID}}`, `{{OWNER_NAME}}` behelyettesítéssel), **kikapcsolt** állapotban.
