@@ -148,7 +148,12 @@ export function initDatabase(dbPathOverride?: string): void {
   // --- Kanban ---
   db.exec(`
     CREATE TABLE IF NOT EXISTS kanban_cards (
-      id TEXT PRIMARY KEY,
+      -- NOT NULL is load-bearing: a bare TEXT PRIMARY KEY still accepts NULL
+      -- in SQLite (only INTEGER PRIMARY KEY and WITHOUT ROWID reject it), and
+      -- a NULL id makes the card unaddressable on every /api/kanban/<id>
+      -- route. DEFAULT mints the same 8-hex id shape the API generates, so an
+      -- INSERT that leaves the column out still lands a usable card.
+      id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)))),
       title TEXT NOT NULL,
       description TEXT,
       status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','in_progress','testing','waiting','done')),
@@ -185,15 +190,42 @@ export function initDatabase(dbPathOverride?: string): void {
   } catch {
     // column already exists
   }
-  // Migration: add 'testing' status to kanban_cards CHECK constraint.
-  // SQLite can't ALTER a CHECK constraint, so we recreate the table when the
-  // current schema doesn't yet include 'testing'. Idempotent on fresh DBs.
+  // Migration: rebuild kanban_cards when its CHECK constraint predates the
+  // 'testing' status, or when id is still a nullable TEXT PRIMARY KEY. SQLite
+  // can ALTER neither a CHECK constraint nor a NOT NULL, so both fixes ride
+  // the same rebuild. Idempotent on fresh DBs.
+  //
+  // The nullable id caused real data loss of addressability: agents create
+  // cards with a direct `INSERT INTO kanban_cards (title, ...)` through the
+  // sqlite3 CLI, omitting the id column, and SQLite accepted the NULL. Those
+  // cards can't be moved, commented on or audited, because every route looks
+  // them up by id. The backfill below repairs existing rows before the
+  // rebuild so their new ids reach the log, where the owner can find the
+  // cards again.
+  try {
+    const nullIdCards = db.prepare(
+      'SELECT rowid AS rid, title FROM kanban_cards WHERE id IS NULL'
+    ).all() as { rid: number; title: string }[]
+    if (nullIdCards.length > 0) {
+      const backfill = db.prepare(
+        "UPDATE kanban_cards SET id = lower(hex(randomblob(4))) WHERE rowid = ? RETURNING id"
+      )
+      for (const card of nullIdCards) {
+        const { id } = backfill.get(card.rid) as { id: string }
+        logger.warn({ rowid: card.rid, title: card.title, id }, 'kanban_cards: backfilled a NULL card id')
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, 'kanban_cards NULL-id backfill failed -- continuing')
+  }
   try {
     const kcSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='kanban_cards'").get() as { sql: string } | undefined
-    if (kcSchema?.sql && !kcSchema.sql.includes("'testing'")) {
+    const needsTestingStatus = !!kcSchema?.sql && !kcSchema.sql.includes("'testing'")
+    const needsNotNullId = !!kcSchema?.sql && !kcSchema.sql.includes('id TEXT PRIMARY KEY NOT NULL')
+    if (needsTestingStatus || needsNotNullId) {
       db.exec(`
         CREATE TABLE kanban_cards_new (
-          id TEXT PRIMARY KEY,
+          id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)))),
           title TEXT NOT NULL,
           description TEXT,
           status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','in_progress','testing','waiting','done')),
@@ -209,7 +241,7 @@ export function initDatabase(dbPathOverride?: string): void {
           dispatched_at INTEGER
         );
         INSERT INTO kanban_cards_new
-          SELECT id, title, description, status, assignee, priority, project, due_date,
+          SELECT COALESCE(id, lower(hex(randomblob(4)))), title, description, status, assignee, priority, project, due_date,
                  sort_order, created_at, updated_at, archived_at, parent_id, dispatched_at
           FROM kanban_cards;
         DROP TABLE kanban_cards;
@@ -219,7 +251,7 @@ export function initDatabase(dbPathOverride?: string): void {
       db.exec(`CREATE INDEX IF NOT EXISTS idx_kanban_status ON kanban_cards(status, archived_at)`)
     }
   } catch (err) {
-    logger.warn({ err }, 'kanban_cards testing-status migration failed -- continuing')
+    logger.warn({ err }, 'kanban_cards rebuild migration (testing status / NOT NULL id) failed -- continuing')
   }
   // Migration: add agent_id, category, auto_generated columns to memories
   try {

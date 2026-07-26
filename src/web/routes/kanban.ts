@@ -217,8 +217,15 @@ export async function tryHandleKanban(ctx: RouteContext): Promise<boolean> {
   if (path === '/api/kanban' && method === 'POST') {
     const body = await readBody(req)
     const data = JSON.parse(body.toString())
-    const id = randomUUID().slice(0, 8)
-    createKanbanCard({ id, ...data })
+    // The caller may name its own card id (agents use speaking ids like
+    // `card-ro-gyar-org`), but a spread of the raw body must never be able to
+    // blank the generated one: `{ id, ...data }` let a body carrying
+    // `"id": null` through, creating a card no route could address afterwards.
+    // Take the caller's id only when it is a non-empty string, and report back
+    // the id actually stored.
+    const requested = typeof data.id === 'string' ? data.id.trim() : ''
+    const id = requested || randomUUID().slice(0, 8)
+    createKanbanCard({ ...data, id })
     json(res, { ok: true, id })
     return true
   }
