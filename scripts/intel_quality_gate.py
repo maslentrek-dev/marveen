@@ -274,9 +274,12 @@ def _carries_decision_number(signal: dict[str, Any], price_relevant: bool) -> bo
     different question ("how fast does this kind of number go stale?") and
     returns None when it doesn't recognise the signal -- so gating the date
     requirement on it meant the unrecognised signals, i.e. exactly the ones
-    that slip through, switched the date check off for themselves. A fictional
-    6.25% MNB base rate reached the brief that way on 2026-07-27: not
-    price_relevant, in no commodity category, therefore never date-checked.
+    that slip through, switched the date check off for themselves. A 6.25% MNB
+    base rate reached the brief that way on 2026-07-27: not price_relevant, in
+    no commodity category, therefore never date-checked. That number was real
+    until 2026-06-24 and four weeks out of date by the time it was collected,
+    which is the sharper illustration: with no data_as_of, a figure that was
+    true in June is indistinguishable from one that is true today.
 
     The three markers below are properties the collector states directly about
     the signal, not inferences drawn from its wording.
