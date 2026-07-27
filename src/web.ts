@@ -1,14 +1,18 @@
 import http from 'node:http'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { execSync, execFileSync } from 'node:child_process'
 import { PROJECT_ROOT, WEB_HOST, DASHBOARD_PUBLIC_URL, DASHBOARD_ALLOWED_ORIGINS, MAIN_AGENT_ID } from './config.js'
-import { loadOrCreateDashboardToken, checkBearerToken } from './web/dashboard-auth.js'
+import { loadOrCreateDashboardToken } from './web/dashboard-auth.js'
+import { resolveAuth, requiresAuth, isFederationWireEndpoint, type AuthResult } from './web/auth-gate.js'
+import { sweepExpiredSessions } from './web/auth-sessions.js'
 import { isBlockedCrossOriginWrite, originMatchesServedHost } from './web/csrf-origin.js'
 import { json } from './web/http-helpers.js'
 import { detectLanIp } from './web/network-info.js'
 import { AGENTS_BASE_DIR, listAgentNames } from './web/agent-config.js'
-import { ensureAgentHooks, ensureAgentStalenessHook, ensureDefaultScheduledTasks } from './web/agent-scaffold.js'
+import { ensureAgentHooks, ensureAgentStalenessHook, ensureEgressGate, ensureQuarantineReader, ensureDefaultScheduledTasks, agentSettingsPath, ensureAutonomySection } from './web/agent-scaffold.js'
+import { shouldRegisterHooks, pruneStaleHooksFromSettingsFile } from './web/hook-registration-guard.js'
 import { refreshMarveenBotUsername } from './web/telegram.js'
 import { startMessageRouter } from './web/message-router.js'
 import { startUpdateChecker } from './web/update-checker.js'
@@ -17,14 +21,21 @@ import { startChannelPluginMonitor } from './web/channel-monitor.js'
 import { startInboundProber } from './web/inbound-probe.js'
 import { startChannelHealthMonitor } from './web/channel-health-monitor.js'
 import { startStuckInputWatcher } from './web/stuck-input-watcher.js'
+import { startInboxNudgeWatcher } from './web/inbox-nudge-watcher.js'
 import { startStuckToolCallWatcher } from './web/stuck-tool-call-watcher.js'
 import { startReauthHealer } from './web/reauth-healer.js'
 import { startAutoRestartRunner } from './web/auto-restart-runner.js'
 import { startModelFallbackRunner } from './web/model-fallback-runner.js'
+import { startContextGuardRunner } from './web/context-guard-runner.js'
 import { collectTokenUsage } from './web/token-usage.js'
 import { logger } from './logger.js'
+import { tryHandleAuth } from './web/routes/auth.js'
 import { tryHandleProfiles } from './web/routes/profiles.js'
 import { tryHandleMessages } from './web/routes/messages.js'
+import { tryHandleFederation } from './web/routes/federation.js'
+import { startFederationPoller } from './web/federation/poller.js'
+import { startCapabilitySummaryRunner } from './web/federation/capability-runner.js'
+import { ensureFederationClaudeMdSection } from './web/federation/onboarding.js'
 import { tryHandleAgentTerminal } from './web/routes/agent-terminal.js'
 import { tryHandleAgentConversation } from './web/routes/agent-conversation.js'
 import { tryHandleAgentTaskState } from './web/routes/agent-taskstate.js'
@@ -36,6 +47,7 @@ import { tryHandleKanban } from './web/routes/kanban.js'
 import { tryHandleSchedules } from './web/routes/schedules.js'
 import { tryHandleConnectors } from './web/routes/connectors.js'
 import { tryHandleDocs } from './web/routes/docs.js'
+import { tryHandleResearch } from './web/routes/research.js'
 import { tryHandleConnectorsHu } from './web/routes/connectors-hu.js'
 import { tryHandleAgentsSkills } from './web/routes/agents-skills.js'
 import { tryHandleSkills } from './web/routes/skills.js'
@@ -45,16 +57,23 @@ import { tryHandleRecall } from './web/routes/recall.js'
 import { tryHandleBackgroundTasks, sweepOrphanedBackgroundTasks } from './web/routes/background-tasks.js'
 import { tryHandleOverview } from './web/routes/overview.js'
 import { tryHandleUpdates } from './web/routes/updates.js'
+import { tryHandleOnboarding } from './web/routes/onboarding.js'
 import { tryHandleStatus } from './web/routes/status.js'
 import { tryHandleAutonomy } from './web/routes/autonomy.js'
+import { tryHandleApprovals, startApprovalTimeoutSweeper } from './web/routes/approvals.js'
 import { tryHandleTokenUsage } from './web/routes/token-usage.js'
+import { tryHandleCosts, startCostsSyncTask } from './web/routes/costs.js'
 import { tryHandleIdeas } from './web/routes/ideas.js'
 import { tryHandleToolLog } from './web/routes/tool-log.js'
+import { tryHandleSpans } from './web/routes/spans.js'
+import { tryHandleSkillUsage } from './web/routes/skill-usage.js'
 import { tryHandleSettings } from './web/routes/settings.js'
 import { tryHandleAuditLog } from './web/routes/audit-log.js'
+import { tryHandleFleetQ } from './web/routes/fleet-q.js'
 import { tryHandleStatic } from './web/routes/static.js'
 import { tryHandleVoice } from './web/routes/voice.js'
 import { tryHandleVaultSsh } from './web/routes/vault-ssh.js'
+import { tryHandleFleet } from './web/routes/fleet.js'
 import { tryHandleVaultSshKeys } from './web/routes/vault-ssh-keys.js'
 import type { RouteContext } from './web/routes/types.js'
 
@@ -112,34 +131,29 @@ export function startWebServer(port = 3420): http.Server {
       return
     }
 
-    // Auth gate: every /api/* route requires a bearer token in the Authorization
-    // header. Exceptions: the auth-status probe (so the client can tell whether
-    // it needs to prompt the user), and GET requests for avatar images (loaded
-    // via <img src> which can't carry headers -- these are non-sensitive assets).
-    const isPublicApi =
-      (path === '/api/auth/status' && method === 'GET') ||
-      (method === 'GET' && (
-        path === '/api/marveen/avatar' ||
-        /^\/api\/agents\/[^/]+\/avatar$/.test(path)
-      ))
-    if (path === '/api/auth/status' && method === 'GET') {
-      const ok = checkBearerToken(req.headers.authorization, DASHBOARD_TOKEN)
-      return json(res, { authenticated: ok })
-    }
-    // The live pane SSE stream is consumed via EventSource, which cannot set an
-    // Authorization header -- accept the token via ?token= for this one GET
-    // path, validated with the same constant-time check. Everything else stays
-    // header-only.
-    const isSseStream = method === 'GET' && /^\/api\/agents\/[^/]+\/pane\/stream$/.test(path)
-    if (path.startsWith('/api/') && !isPublicApi) {
-      const headerOk = checkBearerToken(req.headers.authorization, DASHBOARD_TOKEN)
-      const queryOk = isSseStream && checkBearerToken(`Bearer ${url.searchParams.get('token') ?? ''}`, DASHBOARD_TOKEN)
-      if (!headerOk && !queryOk) {
-        res.writeHead(401, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'Unauthorized' }))
-        return
+    // Auth gate: resolve the request's principal once via the extracted gate
+    // (bearer -> SSE ?token= -> endpoint-scoped federation token -> mv_session
+    // cookie). Bearer stays highest precedence and byte-identical, so every
+    // fleet curl call keeps working with users present or absent. requiresAuth()
+    // decides whether a missing principal is a 401 (gated /api/* + fleet
+    // manifest) or a public probe (auth status/login, avatars).
+    const auth: AuthResult = resolveAuth(req, url, path, method, DASHBOARD_TOKEN)
+    if (requiresAuth(path, method) && auth.kind === 'none') {
+      if (isFederationWireEndpoint(path, method)) {
+        // 401s are otherwise silent; federation-endpoint auth failures are the
+        // brute-force surface -- make them visible (round-2 scoped-token gate).
+        logger.warn({ path, method }, 'federation: rejected wire-endpoint auth')
       }
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Unauthorized' }))
+      return
     }
+    const fedPeerForCtx: string | null = auth.kind === 'federation' ? auth.peer : null
+    const ctxAuth =
+      auth.kind === 'token' ? { kind: 'token' as const }
+      : auth.kind === 'session' ? { kind: 'session' as const, user: auth.user }
+      : auth.kind === 'federation' ? { kind: 'federation' as const, peer: auth.peer }
+      : undefined
 
     // The mobile-login QR needs a URL the phone can actually reach. When the
     // desktop opens the dashboard on localhost, window.location.origin is
@@ -151,10 +165,12 @@ export function startWebServer(port = 3420): http.Server {
     }
 
     try {
-      const routeCtx: RouteContext = { req, res, path, method, url }
+      const routeCtx: RouteContext = { req, res, path, method, url, fedPeer: fedPeerForCtx, auth: ctxAuth }
 
+      if (await tryHandleAuth(routeCtx)) return
       if (await tryHandleProfiles(routeCtx)) return
       if (await tryHandleMessages(routeCtx)) return
+      if (await tryHandleFederation(routeCtx)) return
       if (await tryHandleDailyLog(routeCtx)) return
       if (await tryHandleMemories(routeCtx)) return
       if (await tryHandleMigrate(routeCtx)) return
@@ -163,6 +179,7 @@ export function startWebServer(port = 3420): http.Server {
       if (await tryHandleConnectorsHu(routeCtx)) return
       if (await tryHandleConnectors(routeCtx)) return
       if (await tryHandleDocs(routeCtx)) return
+      if (await tryHandleResearch(routeCtx)) return
       if (await tryHandleAgentsSkills(routeCtx)) return
       if (await tryHandleSkills(routeCtx)) return
       if (await tryHandleAgentTerminal(routeCtx)) return
@@ -174,16 +191,23 @@ export function startWebServer(port = 3420): http.Server {
       if (await tryHandleRecall(routeCtx)) return
       if (await tryHandleOverview(routeCtx)) return
       if (await tryHandleUpdates(routeCtx)) return
+      if (await tryHandleOnboarding(routeCtx)) return
       if (await tryHandleStatus(routeCtx)) return
       if (await tryHandleAutonomy(routeCtx)) return
+      if (await tryHandleApprovals(routeCtx)) return
       if (await tryHandleTokenUsage(routeCtx)) return
+      if (await tryHandleCosts(routeCtx)) return
       if (await tryHandleIdeas(routeCtx)) return
+      if (await tryHandleSpans(routeCtx)) return
       if (await tryHandleToolLog(routeCtx)) return
+      if (await tryHandleSkillUsage(routeCtx)) return
       if (await tryHandleSettings(routeCtx)) return
       if (await tryHandleVoice(routeCtx)) return
       if (await tryHandleVaultSshKeys(routeCtx)) return
       if (await tryHandleVaultSsh(routeCtx)) return
       if (await tryHandleAuditLog(routeCtx)) return
+      if (await tryHandleFleetQ(routeCtx)) return
+      if (await tryHandleFleet(routeCtx)) return
       if (await tryHandleStatic(routeCtx, WEB_DIR)) return
 
       res.writeHead(404)
@@ -255,9 +279,15 @@ export function startWebServer(port = 3420): http.Server {
     logger.info({ port }, `Web dashboard: http://localhost:${port}`)
     // Do NOT log the bearer token: launchd/journal/pipe captures of the
     // structured log would otherwise carry a root-equivalent credential.
-    // Print the bootstrap URL directly to stderr instead so it shows in the
-    // interactive terminal but does not land in the pino log stream.
-    const bootstrapUrl = `http://127.0.0.1:${port}/?token=${DASHBOARD_TOKEN}`
+    // Keeping it out of the pino stream is NOT enough: under launchd stderr
+    // itself is redirected to store/dashboard.error.log, so the token landed
+    // in a plaintext file on every restart anyway (found in the 2026-07-08
+    // audit). Print the full bootstrap URL ONLY when stderr is an interactive
+    // terminal; in a service context print a masked URL plus where to read
+    // the token from disk.
+    const bootstrapUrl = process.stderr.isTTY
+      ? `http://127.0.0.1:${port}/?token=${DASHBOARD_TOKEN}`
+      : `http://127.0.0.1:${port}/?token=<masked -- see store/.dashboard-token>`
     process.stderr.write(
       `\nDashboard access URL (paste into browser, token is stored afterward):\n  ${bootstrapUrl}\n\n`
     )
@@ -331,11 +361,20 @@ export function startWebServer(port = 3420): http.Server {
   const channelHealthInterval = webOnly ? undefined : startChannelHealthMonitor()
   if (!webOnly) logger.info('Channel MCP health monitor started (60s poll, 45s offset)')
 
+  // CostOps: reflect the local config's fixed costs into the ledger once at boot + every
+  // 10 minutes. Deliberately NOT done inside the GET /api/costs/summary handler -- a read
+  // endpoint must not write (was flagged in review); this is the one place that does.
+  const costsSyncInterval = webOnly ? undefined : startCostsSyncTask()
+  if (!webOnly) logger.info('CostOps fixed-cost sync started (10min poll + startup)')
+
   const stuckInputInterval = webOnly ? undefined : startStuckInputWatcher()
   if (!webOnly) logger.info('Stuck-input watcher started (15s poll, 20s offset)')
 
   const stuckToolCallInterval = webOnly ? undefined : startStuckToolCallWatcher()
   if (!webOnly) logger.info('Stuck-tool-call watcher started (30s poll, 35s offset)')
+
+  const inboxNudgeInterval = webOnly ? undefined : startInboxNudgeWatcher()
+  if (!webOnly) logger.info('Inbox nudge watcher started (20s poll, 55s offset)')
 
   const reauthHealerInterval = webOnly ? undefined : startReauthHealer()
   if (!webOnly && reauthHealerInterval) logger.info('Reauth healer started (3min poll, 90s offset)')
@@ -346,11 +385,35 @@ export function startWebServer(port = 3420): http.Server {
   const modelFallbackInterval = webOnly ? undefined : startModelFallbackRunner()
   if (!webOnly) logger.info('Model-fallback runner started (60s poll, 50s offset)')
 
+  const contextGuardInterval = webOnly ? undefined : startContextGuardRunner()
+  if (!webOnly) logger.info('Context-guard runner started (5min poll, 4.5min initial delay)')
+
   const updateCheckerInterval = webOnly ? undefined : startUpdateChecker()
   if (!webOnly) logger.info('Update checker started (15min poll)')
 
+  const federationPollerInterval = webOnly ? undefined : startFederationPoller()
+  if (!webOnly) logger.info('Federation manifest poller started (10min poll, 25s offset)')
+
+  const capabilityRunnerInterval = webOnly ? undefined : startCapabilitySummaryRunner()
+  if (!webOnly) logger.info('Capability summary runner started (5min poll, 65s offset; idle while federation is off)')
+
   // Collect token usage from JSONL transcripts every hour so the run-history
   // token estimates stay fresh without requiring a manual dashboard visit.
+  // Sweep timed-out pending approvals every minute
+  const approvalTimeoutInterval = startApprovalTimeoutSweeper()
+
+  // Hourly sweep of expired browser-login sessions (7d idle / 30d absolute).
+  // Runs regardless of WEB_ONLY -- it is a cheap indexed delete on the shared DB
+  // and keeps auth_sessions from growing unboundedly on any instance.
+  const authSessionSweepInterval = setInterval(() => {
+    try {
+      const swept = sweepExpiredSessions()
+      if (swept > 0) logger.info({ swept }, 'Expired auth sessions swept')
+    } catch (err) {
+      logger.warn({ err }, 'Auth session sweep failed')
+    }
+  }, 60 * 60 * 1000)
+
   const tokenCollectInterval = webOnly ? undefined : setInterval(() => {
     collectTokenUsage().catch(err => logger.warn({ err }, 'Periodic token usage collection failed'))
   }, 60 * 60 * 1000)
@@ -379,22 +442,54 @@ export function startWebServer(port = 3420): http.Server {
   // the first dashboard load. Re-fetched lazily otherwise.
   refreshMarveenBotUsername().catch(() => {})
 
+  // Reconcile the federation onboarding block in the main agent's CLAUDE.md
+  // EARLY (before the channels session may read the file) and only on live
+  // instances: a WEB_ONLY staging copy must never rewrite the persona file
+  // (do NOT copy the hook backfill's ungated placement). The ensure heals
+  // the two known loss vectors: update.sh --regen-claudemd and a stale
+  // dashboard-editor buffer PUT.
+  if (!webOnly) {
+    ensureFederationClaudeMdSection()
+    ensureAutonomySection(MAIN_AGENT_ID)
+  }
+
   // Backfill the PreCompact hook into existing agents' settings.json so the
   // auto-skill / auto-memory flow runs on context compaction. No-op if the
   // agent already has its own hooks block.
-  try {
-    const patched: string[] = []
-    const stalePatched: string[] = []
-    // Include the main agent (MAIN_AGENT_ID) so the voice hook is also seeded
-    // into ~/.claude/settings.json alongside existing hooks (e.g. telegram_progress.py).
-    for (const agentName of [MAIN_AGENT_ID, ...listAgentNames()]) {
-      if (ensureAgentHooks(agentName)) patched.push(agentName)
-      if (ensureAgentStalenessHook(agentName)) stalePatched.push(agentName)
+  //
+  // Guarded: a worktree checkout or a WEB_ONLY staging instance must NEVER
+  // register hooks -- its PROJECT_ROOT is temporary, and baking it into the
+  // user-global ~/.claude/settings.json leaves stale absolute paths behind
+  // once the worktree is deleted. A failing (exit 2) UserPromptSubmit hook
+  // then BLOCKS every prompt and deafens the main agent (2026-07-11 incident).
+  const hookDecision = shouldRegisterHooks({ projectRoot: PROJECT_ROOT, webOnly, tmpDir: tmpdir() })
+  if (!hookDecision.register) {
+    logger.info({ reason: hookDecision.reason, projectRoot: PROJECT_ROOT }, 'Hook registration skipped')
+  } else {
+    try {
+      const patched: string[] = []
+      const stalePatched: string[] = []
+      const egressPatched: string[] = []
+      const pruned: string[] = []
+      // Include the main agent (MAIN_AGENT_ID) so the voice hook is also seeded
+      // into ~/.claude/settings.json alongside existing hooks (e.g. telegram_progress.py).
+      for (const agentName of [MAIN_AGENT_ID, ...listAgentNames()]) {
+        // Self-heal FIRST: drop entries this app previously wrote whose script
+        // file no longer exists (e.g. a deleted worktree instance's paths), so
+        // the re-registration below lands on a clean, unblocked settings file.
+        pruned.push(...pruneStaleHooksFromSettingsFile(agentSettingsPath(agentName)))
+        if (ensureAgentHooks(agentName)) patched.push(agentName)
+        if (ensureAgentStalenessHook(agentName)) stalePatched.push(agentName)
+        if (ensureEgressGate(agentName)) egressPatched.push(agentName)
+        ensureQuarantineReader(agentName)
+      }
+      if (pruned.length) logger.info({ pruned }, 'Stale hook entries pruned from agent settings.json')
+      if (patched.length) logger.info({ patched }, 'PreCompact hook backfilled into agent settings.json')
+      if (stalePatched.length) logger.info({ patched: stalePatched }, 'staleness-guard UserPromptSubmit hook backfilled into agent settings.json')
+      if (egressPatched.length) logger.info({ patched: egressPatched }, 'egress-gate WebFetch hook backfilled into agent settings.json')
+    } catch (err) {
+      logger.warn({ err }, 'Agent hook backfill skipped')
     }
-    if (patched.length) logger.info({ patched }, 'PreCompact hook backfilled into agent settings.json')
-    if (stalePatched.length) logger.info({ patched: stalePatched }, 'staleness-guard UserPromptSubmit hook backfilled into agent settings.json')
-  } catch (err) {
-    logger.warn({ err }, 'Agent hook backfill skipped')
   }
 
   try {
@@ -423,12 +518,19 @@ export function startWebServer(port = 3420): http.Server {
     clearInterval(scheduleInterval)
     if (pluginMonitorInterval) clearInterval(pluginMonitorInterval)
     clearInterval(channelHealthInterval)
+    if (costsSyncInterval) clearInterval(costsSyncInterval)
     clearInterval(stuckInputInterval)
     clearInterval(stuckToolCallInterval)
+    if (inboxNudgeInterval) clearInterval(inboxNudgeInterval)
     if (reauthHealerInterval) clearInterval(reauthHealerInterval)
     clearInterval(autoRestartInterval)
     clearInterval(modelFallbackInterval)
+    clearInterval(contextGuardInterval)
+    clearInterval(approvalTimeoutInterval)
+    clearInterval(authSessionSweepInterval)
     clearInterval(updateCheckerInterval)
+    if (federationPollerInterval) clearInterval(federationPollerInterval)
+    if (capabilityRunnerInterval) clearInterval(capabilityRunnerInterval)
     clearInterval(tokenCollectInterval)
     return origClose(cb)
   }

@@ -9,6 +9,7 @@ import {
   DB_FILENAME,
   PROJECT_ROOT,
   OWNER_NAME,
+  APP_TZ,
 } from './config.js'
 import { getHeartbeatKanbanSummary, getActiveScheduledTaskCount } from './db.js'
 import { getCalendarEvents, type CalendarEvent } from './google-api.js'
@@ -16,6 +17,7 @@ import { runAgent } from './agent.js'
 import { notifyTelegram } from './notify.js'
 import { logger } from './logger.js'
 import { wrapUntrusted, UNTRUSTED_PREAMBLE } from './prompt-safety.js'
+import { CHANNEL_PLUGIN_IDS } from './web/plugin-ids.js'
 
 // Isolation cwd for the heartbeat sub-agent. Keep this OUT of PROJECT_ROOT
 // so the @anthropic-ai/claude-agent-sdk-spawned headless claude does NOT
@@ -58,11 +60,7 @@ const HEARTBEAT_CONFIG_DIR = join(HEARTBEAT_AGENT_CWD, '.claude-config')
 // its own bun poller against the same bot token -> 409 Conflict -> Marveen
 // channel down by 09:02:45. Project-scope `enabledPlugins: false` overrides
 // the user-scope `true` per Claude Code settings precedence.
-const HEARTBEAT_DISABLED_PLUGINS = [
-  'telegram@claude-plugins-official',
-  'slack-channel@marveen-marketplace',
-  'discord@claude-plugins-official',
-] as const
+const HEARTBEAT_DISABLED_PLUGINS = Object.values(CHANNEL_PLUGIN_IDS)
 
 interface ClaudeSettings {
   enabledPlugins?: Record<string, boolean>
@@ -379,7 +377,7 @@ function shouldNotify(data: HeartbeatData): boolean {
 // --- Agent prompt ---
 
 function buildAgentPrompt(data: HeartbeatData): string {
-  const timeStr = data.timestamp.toLocaleString('hu-HU', { timeZone: 'Europe/Budapest' })
+  const timeStr = data.timestamp.toLocaleString('hu-HU', { timeZone: APP_TZ })
 
   // Preamble first so the <untrusted> tag convention is established before any
   // attacker-controlled strings (calendar/kanban/email titles) appear.
@@ -397,7 +395,7 @@ function buildAgentPrompt(data: HeartbeatData): string {
   } else {
     for (const ev of data.calendar) {
       const start = ev.start?.dateTime
-        ? new Date(ev.start.dateTime).toLocaleTimeString('hu-HU', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Budapest' })
+        ? new Date(ev.start.dateTime).toLocaleTimeString('hu-HU', { hour: '2-digit', minute: '2-digit', timeZone: APP_TZ })
         : 'egesz napos'
       const attendeesRaw = ev.attendees?.map((a) => a.displayName || a.email).join(', ') || '-'
       const summaryWrapped = wrapUntrusted('gcal-event-summary', ev.summary ?? '(cim nelkul)')
@@ -428,7 +426,7 @@ function buildAgentPrompt(data: HeartbeatData): string {
   prompt += `- Aktiv utemezett feladatok: ${data.tasks.count}\n`
   if (data.tasks.nextRun) {
     const nextDate = new Date(data.tasks.nextRun * 1000)
-    prompt += `- Kovetkezo feladat: ${nextDate.toLocaleString('hu-HU', { timeZone: 'Europe/Budapest' })}\n`
+    prompt += `- Kovetkezo feladat: ${nextDate.toLocaleString('hu-HU', { timeZone: APP_TZ })}\n`
   }
 
   return prompt
@@ -542,8 +540,8 @@ function scheduleNext(delayMs: number): void {
     const nextDelayMs = msUntilNextHeartbeat()
     const nextRun = new Date(Date.now() + nextDelayMs)
     logger.info(
-      { nextRun: nextRun.toLocaleString('hu-HU', { timeZone: 'Europe/Budapest' }) },
-      `Heartbeat kovetkezo: ${nextRun.toLocaleTimeString('hu-HU', { timeZone: 'Europe/Budapest' })}`
+      { nextRun: nextRun.toLocaleString('hu-HU', { timeZone: APP_TZ }) },
+      `Heartbeat kovetkezo: ${nextRun.toLocaleTimeString('hu-HU', { timeZone: APP_TZ })}`
     )
     scheduleNext(nextDelayMs)
   }, delayMs)
@@ -553,8 +551,8 @@ export function initHeartbeat(): void {
   const delayMs = msUntilNextHeartbeat()
   const nextRun = new Date(Date.now() + delayMs)
   logger.info(
-    { nextRun: nextRun.toLocaleString('hu-HU', { timeZone: 'Europe/Budapest' }) },
-    `Heartbeat utemezve (kovetkezo: ${nextRun.toLocaleTimeString('hu-HU', { timeZone: 'Europe/Budapest' })})`
+    { nextRun: nextRun.toLocaleString('hu-HU', { timeZone: APP_TZ }) },
+    `Heartbeat utemezve (kovetkezo: ${nextRun.toLocaleTimeString('hu-HU', { timeZone: APP_TZ })})`
   )
   scheduleNext(delayMs)
 }

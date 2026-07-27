@@ -105,7 +105,7 @@ describe('buildFtsMatchExpression', () => {
     // No bare *, no doubled **.
     expect(out).not.toMatch(/\*\*/)
     expect(out).not.toMatch(/(^| )\*/)
-    expect(out).toBe('foo* bar* baz* quxzap*')
+    expect(out).toBe('foo* bar* baz* qux* zap*')
   })
 
   it('caps at 20 tokens', () => {
@@ -195,6 +195,16 @@ describe('pending task retries', () => {
     expect(markPendingTaskRetryAlert('task-e', 'main', 7_000_200)).toBe(false)
     const row = getPendingTaskRetry('task-e', 'main')!
     expect(row.alert_sent_at).toBe(7_000_100)
+  })
+
+  it('markAlert re-stamps when the existing stamp is older than the cutoff (dead-man re-alert)', () => {
+    upsertPendingTaskRetry('task-e2', 'main', 7_100_000, 'busy')
+    expect(markPendingTaskRetryAlert('task-e2', 'main', 7_100_100)).toBe(true)
+    // Stamp (7_100_100) is NOT older than a cutoff below it -> blocked.
+    expect(markPendingTaskRetryAlert('task-e2', 'main', 7_100_200, 7_100_100)).toBe(false)
+    // Stamp IS older than the cutoff -> re-claimed, stamp updated.
+    expect(markPendingTaskRetryAlert('task-e2', 'main', 7_100_300, 7_100_101)).toBe(true)
+    expect(getPendingTaskRetry('task-e2', 'main')!.alert_sent_at).toBe(7_100_300)
   })
 
   it('separate (name, agent) pairs are distinct rows', () => {

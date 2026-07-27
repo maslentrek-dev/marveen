@@ -85,4 +85,111 @@ describe('applyStuckRestartBusyGuard', () => {
     expect(applyStuckRestartBusyGuard('idle', 'skip')).toBe('skip')
     expect(applyStuckRestartBusyGuard('busy', 'skip')).toBe('skip')
   })
+
+  // Deadlock carve-out (2026-07-25 hermes incident): a parked machine-injected
+  // block with NO soft remedy must not defer forever -- the keepalive backstop
+  // defers on the same 'typing' signal, so the blanket defer muted the channel
+  // permanently. Restart is allowed ONLY for machine-origin + no-remedy.
+  describe('typing deadlock carve-out', () => {
+    it('restarts a machine-origin parked input that soft recovery cannot fix', () => {
+      expect(applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: true, softRemedy: false })).toBe('restart')
+      expect(applyStuckRestartBusyGuard('typing', 'alert', { machineOrigin: true, softRemedy: false })).toBe('alert')
+    })
+
+    it('keeps deferring while soft recovery still has a move (channel-block re-inject)', () => {
+      expect(applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: true, softRemedy: true })).toBe('skip')
+    })
+
+    it('keeps deferring for a possibly human draft (not machine-origin)', () => {
+      expect(applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: false, softRemedy: false })).toBe('skip')
+    })
+
+    it('a busy pane always defers, carve-out or not', () => {
+      expect(applyStuckRestartBusyGuard('busy', 'restart', { machineOrigin: true, softRemedy: false })).toBe('skip')
+    })
+
+    it('without carve-out facts the legacy blanket typing-defer applies', () => {
+      expect(applyStuckRestartBusyGuard('typing', 'restart')).toBe('skip')
+    })
+  })
+})
+
+// Main parked-input operator alert (2026-07-08 policy): REAL typed input
+// wedging the main session gets an ALERT -- never an auto-clear, never a
+// restart while 'typing'. One-shot per parked-text signature.
+import { shouldAlertMainParkedInput } from '../web/channel-monitor.js'
+
+describe('shouldAlertMainParkedInput', () => {
+  it('alerts when typing + exhausted + not yet alerted for this text', () => {
+    expect(shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-a', null)).toBe(true)
+  })
+
+  it('does not alert twice for the same parked text (one-shot per spell)', () => {
+    expect(shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-a', 'sig-a')).toBe(false)
+  })
+
+  it('alerts again when a DIFFERENT text parks after a previous alert', () => {
+    expect(shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-b', 'sig-a')).toBe(true)
+  })
+
+  it('stays silent while soft recovery still has attempts left', () => {
+    expect(shouldAlertMainParkedInput('typing', MAX_ATTEMPTS - 1, MAX_ATTEMPTS, 'sig-a', null)).toBe(false)
+  })
+
+  it('stays silent when the pane is busy (working, not wedged) or idle', () => {
+    expect(shouldAlertMainParkedInput('busy', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-a', null)).toBe(false)
+    expect(shouldAlertMainParkedInput('idle', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-a', null)).toBe(false)
+    expect(shouldAlertMainParkedInput(null, MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-a', null)).toBe(false)
+  })
+
+  it('stays silent when nothing is parked', () => {
+    expect(shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, null, null)).toBe(false)
+  })
+})
+
+// Hand-merge regression guard (2026-07-25): maybeRestartWedgedMainChannel's
+// human-alert block (6fce639, the Balogh-near-miss policy) was reconciled
+// with the upstream deadlock carve-out (d5eaee8, the hermes-incident fix) by
+// gating the alert on `action === 'skip' && !machineOrigin`. These cases
+// exercise BOTH real exported pure functions in the exact sequence the merged
+// integration code uses, proving the composition -- not just each function
+// in isolation -- behaves per the Balogh/hermes policy: one event is never
+// both a restart AND an alert.
+describe('merged deadlock-carveout + human-alert policy (2026-07-25 hand-merge)', () => {
+  it('machine-origin, no soft remedy: busy-guard escalates past skip -- the human-alert block (gated on action===skip) never runs, so this event is a restart, not an alert', () => {
+    const action = applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: true, softRemedy: false })
+    expect(action).toBe('restart')
+  })
+
+  it('human-origin wedged draft: busy-guard defers to skip, the alert fires exactly once for this text, then stays silent on repeat ticks', () => {
+    const action = applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: false, softRemedy: false })
+    expect(action).toBe('skip')
+    const machineOrigin = false
+    // merged code's guard: action === 'skip' && !machineOrigin && shouldAlertMainParkedInput(...)
+    expect(action === 'skip' && !machineOrigin &&
+      shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-x', null)).toBe(true)
+    // second tick, same parked text, already alerted -> one-shot dedup holds
+    expect(action === 'skip' && !machineOrigin &&
+      shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-x', 'sig-x')).toBe(false)
+  })
+
+  it('recoverable machine-origin (soft remedy still available): defers to skip WITHOUT alerting -- not yet a genuine wedge, give the soft retry another tick', () => {
+    const action = applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin: true, softRemedy: true })
+    expect(action).toBe('skip')
+    const machineOrigin = true
+    expect(action === 'skip' && !machineOrigin &&
+      shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-y', null)).toBe(false)
+  })
+
+  it('never both: for any single machineOrigin/softRemedy combination, exactly one of {restart escalates, alert fires} is possible, never both', () => {
+    for (const machineOrigin of [true, false]) {
+      for (const softRemedy of [true, false]) {
+        const action = applyStuckRestartBusyGuard('typing', 'restart', { machineOrigin, softRemedy })
+        const escalates = action !== 'skip'
+        const alerts = action === 'skip' && !machineOrigin &&
+          shouldAlertMainParkedInput('typing', MAX_ATTEMPTS, MAX_ATTEMPTS, 'sig-z', null)
+        expect(escalates && alerts).toBe(false)
+      }
+    }
+  })
 })
