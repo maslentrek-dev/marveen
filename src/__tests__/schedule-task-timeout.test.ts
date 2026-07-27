@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { decideTaskTimeout, TASK_FIRE_GRACE_MS, TASK_FIRE_TIMEOUT_MS } from '../web/schedule-runner.js'
+import {
+  decideTaskTimeout,
+  paneProgressSignature,
+  TASK_FIRE_GRACE_MS,
+  TASK_FIRE_STALL_MS,
+  TASK_FIRE_TIMEOUT_MS,
+} from '../web/schedule-runner.js'
 import type { TaskInflightEntry } from '../web/schedule-runner.js'
 
 // Tests for the post-fire timeout watchdog.
@@ -15,12 +21,19 @@ import type { TaskInflightEntry } from '../web/schedule-runner.js'
 
 const GRACE = TASK_FIRE_GRACE_MS   // 30_000
 const TIMEOUT = TASK_FIRE_TIMEOUT_MS // 300_000
+const STALL = TASK_FIRE_STALL_MS   // 300_000
 const MAX_TRACK = 6 * 60 * 60_000   // 6 hours
 
-const BASE_OPTS = { graceMs: GRACE, timeoutMs: TIMEOUT, maxTrackMs: MAX_TRACK }
+const BASE_OPTS = { graceMs: GRACE, timeoutMs: TIMEOUT, maxTrackMs: MAX_TRACK, stallMs: STALL }
 
-function makeEntry(overrides: Partial<Pick<TaskInflightEntry, 'injectedAt' | 'alerted'>> = {}): Pick<TaskInflightEntry, 'injectedAt' | 'alerted'> {
-  return { injectedAt: 0, alerted: false, ...overrides }
+type Entry = Pick<TaskInflightEntry, 'injectedAt' | 'alerted' | 'lastProgressAt'>
+
+// lastProgressAt defaults to the injection time, i.e. "nothing has moved since
+// the task started". That is the shape the pre-existing cases below already
+// meant by "still busy", so they keep asserting what they always asserted.
+// Progress is opted INTO via the override, in the stall-gate block.
+function makeEntry(overrides: Partial<Entry> = {}): Entry {
+  return { injectedAt: 0, alerted: false, lastProgressAt: 0, ...overrides }
 }
 
 // --- Grace period ---
@@ -80,6 +93,86 @@ describe('decideTaskTimeout: timeout alert', () => {
     const entry = makeEntry({ injectedAt: 0 })
     const now = TIMEOUT - 1
     expect(decideTaskTimeout(entry, 'busy', now, BASE_OPTS)).toBe('hold')
+  })
+})
+
+// --- Stall gate (why the alert stopped crying wolf) ---
+//
+// Measured 2026-07-27: the duration-only alert fired 12 times in 3 days across
+// 4 tasks and 4 agents, every one of them on a task that then finished fine.
+// Spock's hirszerzo genuinely takes up to 13.5 min (11m45s on the run Arnold
+// reported), while the threshold was 5 min -- so the alert was guaranteed to
+// fire on healthy work. Duration alone cannot separate the two: the real wedge
+// on 2026-07-26 sat still for 8m51s, INSIDE the legitimate duration range.
+// Movement is what separates them.
+
+describe('decideTaskTimeout: stall gate', () => {
+  it('holds a long-running task that is still producing output', () => {
+    // 20 minutes in -- far past the duration threshold -- but the pane moved
+    // one second ago. This is the exact case that used to false-alarm.
+    const now = TIMEOUT * 4
+    const entry = makeEntry({ injectedAt: 0, lastProgressAt: now - 1_000 })
+    expect(decideTaskTimeout(entry, 'busy', now, BASE_OPTS)).toBe('hold')
+  })
+
+  it('alerts once the pane has been silent for the stall window', () => {
+    const now = TIMEOUT + STALL
+    const entry = makeEntry({ injectedAt: 0, lastProgressAt: 0 })
+    expect(decideTaskTimeout(entry, 'busy', now, BASE_OPTS)).toBe('alert')
+  })
+
+  it('holds one ms before the stall window closes', () => {
+    const now = TIMEOUT * 4
+    const entry = makeEntry({ injectedAt: 0, lastProgressAt: now - STALL + 1 })
+    expect(decideTaskTimeout(entry, 'busy', now, BASE_OPTS)).toBe('hold')
+  })
+
+  it('still requires the duration gate: fresh task frozen from the start holds', () => {
+    // Silent since injection, but only 1 min in. Both gates must pass, so a
+    // slow start is not enough to raise an alarm.
+    const entry = makeEntry({ injectedAt: 0, lastProgressAt: 0 })
+    expect(decideTaskTimeout(entry, 'busy', 60_000, BASE_OPTS)).toBe('hold')
+  })
+
+  it('does not alert a task that went quiet only briefly after a long run', () => {
+    const now = TIMEOUT * 10
+    const entry = makeEntry({ injectedAt: 0, lastProgressAt: now - 30_000 })
+    expect(decideTaskTimeout(entry, 'busy', now, BASE_OPTS)).toBe('hold')
+  })
+})
+
+// --- Progress signature ---
+
+describe('paneProgressSignature', () => {
+  const withClock = (clock: string, tokens: string, tail = '') =>
+    `⏺ Running a search\n\n✻ Accomplishing… (${clock} · ↓ ${tokens} tokens)\n${tail}`
+
+  it('ignores the elapsed clock, which ticks even when nothing is happening', () => {
+    // THE load-bearing case. A wedged agent still renders a rising clock, so a
+    // raw hash would report progress forever and the stall gate would never
+    // close. Same token count + same output = same signature.
+    expect(paneProgressSignature(withClock('3m 8s', '9.3k')))
+      .toBe(paneProgressSignature(withClock('9m 42s', '9.3k')))
+  })
+
+  it('sees a rising token counter as progress', () => {
+    expect(paneProgressSignature(withClock('3m 8s', '9.3k')))
+      .not.toBe(paneProgressSignature(withClock('3m 8s', '12.1k')))
+  })
+
+  it('sees new tool output as progress even when the counter is unchanged', () => {
+    expect(paneProgressSignature(withClock('3m 8s', '9.3k', '')))
+      .not.toBe(paneProgressSignature(withClock('3m 8s', '9.3k', '⏺ Ran 1 shell command')))
+  })
+
+  it('treats a failed capture as empty rather than as fake progress', () => {
+    expect(paneProgressSignature(null)).toBe('')
+    expect(paneProgressSignature(null)).toBe(paneProgressSignature(''))
+  })
+
+  it('is stable across repeated calls on identical input', () => {
+    const pane = withClock('1m 0s', '2.2k')
+    expect(paneProgressSignature(pane)).toBe(paneProgressSignature(pane))
   })
 })
 

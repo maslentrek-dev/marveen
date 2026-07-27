@@ -83,6 +83,16 @@ const RESUBMIT_MAX_ATTEMPTS = 6
 // evicted regardless, so a permanently stuck agent does not accumulate entries.
 export const TASK_FIRE_GRACE_MS = 30_000
 export const TASK_FIRE_TIMEOUT_MS = 300_000
+// How long the pane must show NO progress before a busy task is called stuck.
+// Deliberately not folded into TASK_FIRE_TIMEOUT_MS: the two gates ask different
+// questions ("has it run long?" and "has it moved lately?") and an alert now
+// needs both, so the earliest an alert can fire is TIMEOUT + STALL.
+//
+// Residual risk, stated rather than hidden: a single legitimate tool call that
+// emits nothing for more than 5 minutes still looks stalled. That is far rarer
+// than the failure this replaces -- every long-but-healthy run alerting -- and
+// the alert remains advisory (it notifies, it does not kill the task).
+export const TASK_FIRE_STALL_MS = 300_000
 const TASK_FIRE_MAX_TRACK_MS = 6 * 60 * 60_000
 
 export interface TaskInflightEntry {
@@ -92,6 +102,43 @@ export interface TaskInflightEntry {
   host: string | null
   injectedAt: number
   alerted: boolean
+  // Progress tracking (see paneProgressSignature). lastSignature is the last
+  // observed content fingerprint of the target pane; lastProgressAt is when it
+  // last CHANGED. Elapsed time alone cannot tell a wedged task from a slow one,
+  // so the alert needs "has it moved recently", not just "how long has it run".
+  lastSignature: string
+  lastProgressAt: number
+}
+
+// A live turn renders a spinner line like "Accomplishing… (3m 8s · ↓ 9.3k
+// tokens)". The ELAPSED part ticks every second no matter what, including while
+// the agent is blocked on a tool call that will never return -- so hashing the
+// raw pane would report progress forever and the stall check would be useless.
+// The TOKEN counter is the honest signal: it only advances when output actually
+// arrives. Strip the elapsed clock, keep everything else (token counts and the
+// tool-output lines above), and fingerprint that.
+//
+// Measured 2026-07-27 on 7 days of transcripts: Spock's genuine work spans have
+// a median of 17 s and a p99 of 6.2 min, with a legitimate maximum of 13.5 min,
+// while the real wedge on 2026-07-26 sat still for 8m51s. The two ranges
+// OVERLAP, which is exactly why the old pure-duration threshold could not
+// separate them and fired on healthy runs instead (12 false alerts across 4
+// tasks and 4 agents in 3 days).
+const PANE_ELAPSED_CLOCK_RX = /\(\s*(?:\d+m\s*)?\d+s\s*·/g
+
+export function paneProgressSignature(pane: string | null): string {
+  if (!pane) return ''
+  const normalized = pane.replace(PANE_ELAPSED_CLOCK_RX, '(·')
+  // Cheap non-cryptographic fingerprint; collisions only cost a delayed alert,
+  // and storing the whole pane per in-flight entry is not worth the memory.
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < normalized.length; i++) {
+    const c = normalized.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193)
+    h2 = Math.imul(h2 + c, 0x85ebca6b) ^ (h2 >>> 13)
+  }
+  return `${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}:${normalized.length}`
 }
 
 // Active task/heartbeat injections keyed by `${taskName}@${agentName}`.
@@ -114,18 +161,22 @@ export type TaskTimeoutDecision = 'clear' | 'alert' | 'hold'
 // Clearing on these states would drop the entry before the 300s timeout can
 // fire, producing false-negative coverage for genuinely stuck tasks.
 export function decideTaskTimeout(
-  entry: Pick<TaskInflightEntry, 'injectedAt' | 'alerted'>,
+  entry: Pick<TaskInflightEntry, 'injectedAt' | 'alerted' | 'lastProgressAt'>,
   paneState: PaneState | null,
   now: number,
-  opts: { graceMs: number; timeoutMs: number; maxTrackMs: number },
+  opts: { graceMs: number; timeoutMs: number; maxTrackMs: number; stallMs: number },
 ): TaskTimeoutDecision {
   const elapsed = now - entry.injectedAt
   if (elapsed >= opts.maxTrackMs) return 'clear'
   if (paneState === 'idle') return 'clear'
   if (entry.alerted) return 'hold'
   if (elapsed < opts.graceMs) return 'hold'
-  if (paneState === 'busy' && elapsed >= opts.timeoutMs) return 'alert'
-  return 'hold'
+  if (paneState !== 'busy' || elapsed < opts.timeoutMs) return 'hold'
+  // Busy and past the duration threshold is NOT enough on its own -- that is
+  // what made the old alert fire on every long-but-healthy run. Require the
+  // pane to have gone quiet too: a working agent keeps emitting output, a
+  // wedged one does not.
+  return now - entry.lastProgressAt >= opts.stallMs ? 'alert' : 'hold'
 }
 
 export type ResubmitAction = 'none' | 'enter' | 'reinject' | 'giveup'
@@ -487,6 +538,11 @@ async function attemptFireTask(
       host,
       injectedAt: now,
       alerted: false,
+      // Seed progress at injection time: the grace period covers the gap before
+      // the first pane sample, and an empty seed signature guarantees the first
+      // sample counts as movement rather than as 5 minutes of silence.
+      lastSignature: '',
+      lastProgressAt: now,
     })
 
     // Post-send verify: if the agent started a new turn during our chunk
@@ -824,10 +880,19 @@ export function startScheduleRunner(): NodeJS.Timeout {
     for (const [key, entry] of taskInflightMap) {
       const pane = capturePane(entry.session, entry.host)
       const state = pane != null ? detectPaneState(pane) : null
+      // Refresh the progress stamp BEFORE deciding. A failed capture returns ''
+      // which simply matches the previous '' or differs once -- it never fakes
+      // ongoing progress, so a broken capture cannot suppress the alert forever.
+      const signature = paneProgressSignature(pane)
+      if (signature !== entry.lastSignature) {
+        entry.lastSignature = signature
+        entry.lastProgressAt = now
+      }
       const decision = decideTaskTimeout(entry, state, now, {
         graceMs: TASK_FIRE_GRACE_MS,
         timeoutMs: TASK_FIRE_TIMEOUT_MS,
         maxTrackMs: TASK_FIRE_MAX_TRACK_MS,
+        stallMs: TASK_FIRE_STALL_MS,
       })
       if (decision === 'clear') {
         taskInflightMap.delete(key)
