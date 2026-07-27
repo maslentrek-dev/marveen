@@ -65,6 +65,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 DB_PATH = Path(
     os.environ.get("INTEL_DB", Path(__file__).resolve().parent.parent / "store" / "intel.db")
@@ -217,8 +218,42 @@ def init_db() -> None:
         pass
 
 
+# Attached to every row the brief reads, so the "undated rows are not number
+# sources" rule travels WITH the data instead of living only in a prompt file.
+# That distinction is the whole lesson of 2026-07-27: filling in data_as_of was
+# also "just a prompt rule", and it stayed empty in 172 rows out of 172. A rule
+# that exists only in a prompt lasts exactly as long as someone reads it.
+NUMBER_CITATION_BLOCKED = (
+    "NINCS data_as_of -- ez a tetel HIR-FORRAS, NEM SZAM-FORRAS. "
+    "Temakent hivatkozhato, de szamot (arat, arfolyamot, szazalekot) NEM szabad "
+    "belole idezni dontesi jelkent. Ha kell a szam, szerezz ra elsodleges forrast "
+    "friss --data-date ertekkel. Visszamenoleg tippelt datummal feltolteni TILOS."
+)
+
+
+def _mark_number_citability(row: dict) -> dict:
+    """Flag a registry row that must not be quoted for its numbers.
+
+    Grandfathering for the rows written before data_as_of was enforced: they
+    keep their place in the brief as topics, they just stop being evidence for
+    a figure. Backfilling a guessed date would be the fabrication the whole
+    fix exists to remove, so the row is marked, never invented into shape.
+    """
+    row["citable_as_number"] = row.get("data_as_of") is not None
+    if not row["citable_as_number"]:
+        row["citation_limit"] = NUMBER_CITATION_BLOCKED
+    return row
+
+
 def get_active_registry(days: int = 14) -> list[dict]:
-    """Return known_facts_registry rows updated within `days` days, excluding closed."""
+    """Return known_facts_registry rows updated within `days` days, excluding closed.
+
+    Each row carries a `citable_as_number` flag (see _mark_number_citability):
+    False means the row has no data_as_of and may appear as a topic but not as
+    the source of a figure. The quality gate enforces the same rule on the way
+    out -- a signal carrying a number without a date is DEGRADED there -- so a
+    grandfathered row cannot reach the brief as a fact through either path.
+    """
     cutoff = int(time.time()) - days * 86400
     with _conn() as con:
         rows = con.execute(
@@ -230,7 +265,7 @@ def get_active_registry(days: int = 14) -> list[dict]:
             """,
             (cutoff,),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [_mark_number_citability(dict(r)) for r in rows]
 
 
 def get_watchlist() -> list[dict]:
@@ -265,16 +300,33 @@ def upsert_registry_fact(
     source: str,
     source_tier: int,
     content: str,
-    status: str = "new",
-    priority_score: float = 0.5,
+    status: str | None = None,
+    priority_score: float | None = None,
     published_at: int | None = None,
     data_as_of: int | None = None,
     verified_at: int | None = None,
     confidence_level: str | None = None,
-    validity: str = "",
-    maslen_area: str = "",
+    validity: str | None = None,
+    maslen_area: str | None = None,
 ) -> str:
     """Insert or update a fact in known_facts_registry. Returns the id.
+
+    Every optional argument means "leave whatever is already there" when None,
+    NOT "reset to the default". This matters because re-collection is normally
+    NARROWER than the first sighting: a later pass may know only the headline
+    and the source, and it must not silently wipe the enrichment a previous
+    pass (or a human) put on the row.
+
+    The UPDATE branch therefore sets only the columns actually supplied. An
+    earlier version overwrote all of them unconditionally, so any narrower
+    re-collection reset status to 'new' -- reopening closed facts -- flattened
+    a tuned priority_score back to 0.5, and blanked published_at/data_as_of/
+    verified_at/confidence_level. A COALESCE cannot fix status/priority_score:
+    'new' and 0.5 are legitimate values, indistinguishable from "unspecified"
+    once they reach SQL. The distinction has to survive in Python, hence None.
+
+    On INSERT the documented defaults still apply (status 'new', priority 0.5,
+    empty validity/maslen_area).
 
     published_at/data_as_of/verified_at are unix timestamps (None if unknown --
     e.g. a source with no clear publication date). confidence_level, if given,
@@ -289,21 +341,36 @@ def upsert_registry_fact(
             "SELECT id FROM known_facts_registry WHERE id = ?", (id,)
         ).fetchone()
         if existing:
+            # Required arguments are always written; optional ones only when the
+            # caller actually supplied them.
+            sets = ["title=?", "domain=?", "source=?", "source_tier=?",
+                    "content=?", "fact_hash=?", "updated_at=?"]
+            params: list[Any] = [title, domain, source, source_tier,
+                                 content, fact_hash, now]
+            optional = (
+                ("status", status),
+                ("priority_score", priority_score),
+                ("published_at", published_at),
+                ("data_as_of", data_as_of),
+                ("verified_at", verified_at),
+                ("confidence_level", confidence_level),
+                ("validity", validity),
+                ("maslen_area", maslen_area),
+            )
+            for column, value in optional:
+                if value is not None:
+                    sets.append(f"{column}=?")
+                    params.append(value)
+            params.append(id)
             con.execute(
-                """
-                UPDATE known_facts_registry
-                SET title=?, domain=?, source=?, source_tier=?, status=?,
-                    priority_score=?, content=?, fact_hash=?, updated_at=?,
-                    published_at=?, data_as_of=?, verified_at=?, confidence_level=?,
-                    validity=?, maslen_area=?
-                WHERE id=?
-                """,
-                (title, domain, source, source_tier, status,
-                 priority_score, content, fact_hash, now,
-                 published_at, data_as_of, verified_at, confidence_level,
-                 validity, maslen_area, id),
+                f"UPDATE known_facts_registry SET {', '.join(sets)} WHERE id=?",
+                params,
             )
         else:
+            status = "new" if status is None else status
+            priority_score = 0.5 if priority_score is None else priority_score
+            validity = "" if validity is None else validity
+            maslen_area = "" if maslen_area is None else maslen_area
             con.execute(
                 """
                 INSERT INTO known_facts_registry
@@ -642,8 +709,18 @@ def dump_active(days: int = 14) -> dict:
     known_facts_registry. unverified_claims is included too, distinctly
     labeled, so the brief can mention it without treating it as a fact.
     """
+    registry = get_active_registry(days)
+    not_citable = [r["id"] for r in registry if not r["citable_as_number"]]
     return {
-        "registry": get_active_registry(days),
+        "registry": registry,
+        # Surfaced as a top-level count as well as a per-row flag: a rule
+        # hidden in row N+37 of a long list is a rule that gets skimmed past.
+        "registry_number_citation_blocked": {
+            "count": len(not_citable),
+            "of_total": len(registry),
+            "ids": not_citable,
+            "rule": NUMBER_CITATION_BLOCKED,
+        },
         "watchlist": get_watchlist(),
         "active_focus": get_active_focus(),
         "price_benchmark": get_price_benchmarks(days),
@@ -687,14 +764,21 @@ def _cli() -> int:
     p_fact.add_argument("--source", required=True, help="URL or source name")
     p_fact.add_argument("--tier", required=True, type=int, choices=(1, 2, 3), help="source tier (1=primary)")
     p_fact.add_argument("--content", required=True)
-    p_fact.add_argument("--status", default="new", choices=("new", "evolving", "stable", "closed"))
-    p_fact.add_argument("--priority", default=0.5, type=float, help="priority_score 0..1")
+    # No argparse defaults on the optional enrichment fields: a default here
+    # would be indistinguishable from an explicit value by the time it reaches
+    # upsert_registry_fact, which would re-introduce the destructive overwrite
+    # the partial UPDATE exists to prevent. Omitted flag -> None -> leave the
+    # stored value alone. A brand new fact still gets 'new' / 0.5 on INSERT.
+    p_fact.add_argument("--status", choices=("new", "evolving", "stable", "closed"),
+                        help="omit to keep the current status (new facts default to 'new')")
+    p_fact.add_argument("--priority", type=float,
+                        help="priority_score 0..1; omit to keep the current score (new facts default to 0.5)")
     p_fact.add_argument("--published-date", help="YYYY-MM-DD, the source's own publication date")
     p_fact.add_argument("--data-date", help="YYYY-MM-DD, the date the underlying data itself refers to (FX/price snapshots)")
     p_fact.add_argument("--verified-date", help="YYYY-MM-DD, when a second source confirmed this")
     p_fact.add_argument("--confidence", choices=CONFIDENCE_LEVELS, help="magas=high / kozepes=medium / alacsony=low / nem_ellenorzott=unverified")
-    p_fact.add_argument("--validity", default="", help="free text: under what condition this fact remains true")
-    p_fact.add_argument("--maslen-area", default="", help="MASLEN business area this touches, e.g. 'HDG pricing'")
+    p_fact.add_argument("--validity", help="free text: under what condition this fact remains true; omit to keep the current text")
+    p_fact.add_argument("--maslen-area", help="MASLEN business area this touches, e.g. 'HDG pricing'; omit to keep the current value")
 
     p_claim = sub.add_parser("add-claim", help="Upsert a claim into unverified_claims_registry (below the known-facts bar)")
     p_claim.add_argument("--id", help="omitted -> deterministic <domain>-<YYYYMMDD>-<hash8>")
@@ -779,7 +863,9 @@ def _cli() -> int:
             upsert_registry_fact(
                 id=fact_id, title=args.title, domain=args.domain, source=args.source,
                 source_tier=args.tier, content=args.content, status=args.status,
-                priority_score=max(0.0, min(1.0, args.priority)),
+                # Clamp only a supplied score; None has to stay None so the
+                # upsert can tell "not specified" from "specified as 0.5".
+                priority_score=None if args.priority is None else max(0.0, min(1.0, args.priority)),
                 published_at=_parse_date(args.published_date),
                 data_as_of=_parse_date(args.data_date),
                 verified_at=_parse_date(args.verified_date),
@@ -858,7 +944,10 @@ def _cli() -> int:
 
     # No subcommand: health counters (also creates the schema on first run).
     print(f"DB: {DB_PATH}")
-    print(f"Active registry (14d): {len(get_active_registry())} rows")
+    active = get_active_registry()
+    blocked = sum(1 for r in active if not r["citable_as_number"])
+    print(f"Active registry (14d): {len(active)} rows"
+          f" ({blocked} without data_as_of -- topic only, not quotable as a figure)")
     print(f"Watchlist: {len(get_watchlist())} rows")
     print(f"Active focus: {len(get_active_focus())} rows")
     print(f"Unverified claims (14d): {len(get_unverified_claims())} rows")

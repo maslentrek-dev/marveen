@@ -72,12 +72,36 @@ tényként megjelenhetnének a briefben:
 
 - **Kritikus szabályok** (bármelyik bukása ⚪ + "Nem kellően ellenőrzött --
   vezetői döntésre nem használható" -- a signal SOHA nem jelenhet meg
-  tényként): van forrás; tény és következtetés külön mezőben; gyorsváltozó
-  (ár/FX/kvóta) adatnál van adat-időpont; ár/FX-jelnél legalább 2 FÜGGETLEN
+  tényként): van forrás; tény és következtetés külön mezőben; **van
+  adat-időpont (`data_as_of`) minden jelnél, amely döntést befolyásoló SZÁMOT
+  hordoz** (`is_decision_signal` VAGY ár/FX-jel VAGY nem üres a `figures[]`) --
+  függetlenül attól, hogy a `data_category` osztályozó felismerte-e; **a
+  `figures[]` MINDEN elemének saját `data_as_of` kell**, egy jel-szintű dátum
+  nem moshat össze több, eltérő időpontú számot -- fordítva viszont: ha MINDEN
+  `figures[]` elem hoz saját dátumot, az ELÉG, jel-szintű `data_as_of` nem kell
+  (ld. lentebb, miért); ár/FX-jelnél legalább 2 FÜGGETLEN
   forrás (a `sources:[{{outlet,origin,is_syndication}}]` szerkezetből a
   különböző `origin`-eket számolja -- 3 URL egy Fastmarkets-szindikációból =
   1 forrás); érvényes ártípus; marketingár csak spec-cel; döntési jelnél a
   MASLEN-hatás `derived_from`-mal levezetve.
+
+  A dátum-szabály 2026-07-27-ig csak akkor volt kritikus, ha a heurisztikus
+  `_data_category` osztályozó "gyorsváltozónak" ismerte fel a jelet -- vagyis
+  pont a fel nem ismert jeleknél kapcsolta ki magát. Így ment át egy soha nem
+  létezett 6,25%-os MNB alapkamat (nem ár-jel, egyik commodity-kategória sem).
+  Az alapértelmezés meg van fordítva: az osztályozó már csak a frissességi
+  HATÁRIDŐT választja ki, azt nem dönti el, hogy kell-e egyáltalán dátum.
+
+  **Miért elég a per-figure dátum, és miért NEM kérünk fölé jel-szintűt is.**
+  Ha egy jel eltérő napokról hoz számokat, és mégis megköveteljük tőle az egy
+  darab jel-szintű `data_as_of`-ot, azzal arra kényszerítjük a gyűjtőt, hogy
+  VÁLASSZON egy dátumot a több közül. Az így keletkező összevont időpontot
+  senki nem mérte meg -- ez ugyanaz a fabrikáció, mint a visszamenőleg tippelt
+  dátum, csak előre felé mutat. Ezért: minden szám hozza a saját dátumát, és
+  ha mind hozza, a jel-szintű dátum elhagyható. A frissességet ilyenkor a
+  LEGRÉGEBBI figure dátumához mérjük (egy jel annyira friss, amennyire a benne
+  lévő legrégebbi szám), de ezt a legrosszabb-eset dátumot csak ellenőrzésre
+  használjuk, sehova nem írjuk vissza a jel dátumaként.
 - **Jelzések** (nem blokkolnak, de látszanak): frissességi határ adattípusonként
   (FX/energia 24h, acél spot/index 5 munkanap, dízel 7 nap, versenytárs-ár 30
   nap -- lejáratkor külön "Elavult referencia -- trendösszehasonlításra"
@@ -88,6 +112,66 @@ tényként megjelenhetnének a briefben:
   túlzó szóhasználat; duplikátum (a valódi `known_facts_registry.fact_hash`
   ellen ellenőrizve); hiányzó publikálási dátum; hiányzó ellentétes-bizonyíték
   jelölés.
+
+**A `freshness_status` NÉGY állapotú, és ez nem egyszerűsíthető háromra.**
+`ok` / `stale` / `undated` / `na`. A csábítás az, hogy az `undated` beolvadjon
+a `stale`-be ("úgyis mindkettő rossz"), vagy az `na`-ba ("úgyis nem tudjuk
+mérni"). Egyik sem igaz. Az "Elavult referencia -- trendösszehasonlításra"
+felirat egy HASZNÁLHATÓSÁGI ENGEDÉLY: azt állítja, hogy a szám régi, de a kora
+ismert, ezért trendhez még jó. Egy ismeretlen korú számról ugyanezt állítani
+pontosan az a fabrikáció, ami miatt ez a kapu létezik. Az `na` viszont
+átengedő -- oda ejteni a dátumtalan döntési számot visszahozná a fail-open
+viselkedést. Tehát: `stale` = tudjuk hogy régi; `undated` = nem tudjuk mennyi
+idős, és ez bukás, ha döntési számot hordoz; `na` = tényleg nincs mit mérni
+(nincs szám, vagy nincs a kategóriához határidő). Aki ezt háromra vonja össze,
+az egyik irányban hazudik, a másikban vakká teszi a kaput.
+
+### Futásnapló: mit engedett át a kapu (2026-07-27, `store/intel-gate-log.jsonl`)
+
+A `validate_batch()` futásonként EGY sort fűz a `store/intel-gate-log.jsonl`
+fájlhoz (felülírás: `INTEL_GATE_LOG=<path>`, kikapcsolás: `INTEL_GATE_LOG=off`;
+a `store/` gitignore-olt, tehát a napló nem kerül a repóba). Tartalma: a futás
+időpontja, jelenként az azonosító, a verdikt, a bukott ellenőrzések és az ALAK
+(hány figure, hánynak van saját forrása, hánynak saját dátuma, van-e jel-szintű
+dátum, hány független forrás, kategória).
+
+Miért kellett: 2026-07-27-ig a kapu bemenetei a brief-promptban készültek, be
+lettek adva, és elszálltak -- **nulla futás volt rögzítve**, tehát visszamenőleg
+nem lehetett megmondani, mit engedett át. Emiatt egy olyan egyszerű kérdés sem
+volt megválaszolható, mint hogy "hány jel bukna el, ha a `figures_have_sources`
+kritikussá válna", és szabályt mérés nélkül átállítani pont az a hiba, amit ez
+a rendszer ki akar irtani.
+
+Két dolog, amit szándékosan NEM csinál:
+- **Nem tárol tartalmat.** Csak alak és azonosító. Ha egy jelnek nincs
+  `dup_key`-e, a `claim`-je HASH-elve kerül be, nem szövegként -- a napló
+  legyen visszaköthető a briefhez anélkül, hogy a brief második példánya lenne.
+- **Nem tud elhasítani egy futást.** A `_log_batch_run` mindent elnyel. Ez
+  szándékos: a napi brief fail-safe-je a kapu bármely hibájára azt mondja, hogy
+  ne menjen ki brief, tehát egy íráshiba (tele lemez, csak olvasható könyvtár)
+  némaságot okozna. A napló hiányozhat; a brief nem hiányozhat amiatt, hogy a
+  napló hiányzott.
+
+A napló MÉRÉSI ÁTHIDALÁS, nem végállapot. Ha a számok a
+`price_benchmark_registry`-be kerülnek -- saját forrással és saját dátummal,
+ahogy a séma szánta --, a forrás és a dátum sorszinten lesz ott, nem egy efemer
+JSON-ban, és ez a kérdés nagyrészt megszűnik.
+
+### Grandfathering: gépi kényszer, nem csak prompt-szabály (2026-07-27)
+
+A `get_active_registry()` minden sorhoz ad egy `citable_as_number` mezőt
+(`data_as_of IS NULL` -> `False`), és a `False` sorok mellé egy `citation_limit`
+magyarázatot. A `--dump` kimenet külön `registry_number_citation_blocked`
+kulcsban is összesíti (darabszám + id-lista), hogy ne egy hosszú lista 37.
+sorában kelljen észrevenni. Jelentése: a sor TÉMAKÉNT hivatkozható a briefben,
+SZÁM-FORRÁSKÉNT nem.
+
+Miért kód és nem prompt: a `data_as_of` kitöltése is "csak prompt-szabály" volt,
+és 172 sorból 172-ben üresen maradt. Egy szabály, ami csak egy prompt-fájlban
+él, pontosan addig él, amíg valaki elolvassa. A prompt-szabály megmarad, de nem
+ez az egyetlen védelmi vonal -- és a kapu a kimenet felől is fogja ugyanezt: egy
+dátum nélküli szám DEGRADED lesz, akármelyik úton próbál a briefbe jutni.
+Visszamenőleg tippelt dátummal feltölteni továbbra is TILOS.
 
 ```bash
 python3 scripts/intel_quality_gate.py --file signals.json   # batch: JSON + emberi összefoglaló
