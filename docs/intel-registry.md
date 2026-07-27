@@ -87,8 +87,13 @@ tényként megjelenhetnének a briefben:
 
   A dátum-szabály 2026-07-27-ig csak akkor volt kritikus, ha a heurisztikus
   `_data_category` osztályozó "gyorsváltozónak" ismerte fel a jelet -- vagyis
-  pont a fel nem ismert jeleknél kapcsolta ki magát. Így ment át egy soha nem
-  létezett 6,25%-os MNB alapkamat (nem ár-jel, egyik commodity-kategória sem).
+  pont a fel nem ismert jeleknél kapcsolta ki magát. Így ment át egy 6,25%-os
+  MNB alapkamat (nem ár-jel, egyik commodity-kategória sem). Ez a szám
+  2026-06-24-ig ÉRVÉNYES volt, és a 07-20-i gyűjtéskor már négy hete nem az.
+  (Előbb "soha nem létezett" értékként írtam le, tévesen; helyesbítve
+  2026-07-27 este. A javított példa a szigorúbb: `data_as_of` nélkül egy
+  júniusban igaz szám megkülönböztethetetlen egy ma igaztól, tehát nem a
+  kitalálás ellen véd elsősorban ez a kapu, hanem az idő ellen.)
   Az alapértelmezés meg van fordítva: az osztályozó már csak a frissességi
   HATÁRIDŐT választja ki, azt nem dönti el, hogy kell-e egyáltalán dátum.
 
