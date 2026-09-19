@@ -145,7 +145,13 @@ def main() -> None:
                 },
                 method="POST",
             ),
-            timeout=3,
+            # A STOPPED dashboard refuses instantly (measured 0.06 s), but a
+            # WEDGED one -- accepting the connection and never answering -- costs
+            # the full timeout on every Skill call, fleet-wide, and says nothing.
+            # Measured 2026-07-27: healthy localhost answers in 1.1-1.7 ms, so 1 s
+            # is ~600x headroom and cannot produce a false timeout; 3 s only bought
+            # a 3x longer stall in the failure case.
+            timeout=1,
         )
     except Exception:
         pass  # never block the agent
